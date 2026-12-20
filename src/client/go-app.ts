@@ -483,7 +483,6 @@ export class GoApp extends HTMLElement {
       ownership: r.result?.reason === "pass" ? r.result.ownership : null,
       hoverColor: mine && !this.pinMode ? myColor : null,
       pinHover: r.status === "playing" && r.you.seat !== null && (!mine || this.pinMode),
-      marks: learn && r.status === "playing" ? learn.marks : [],
     };
     if (learn)
       (this.$("#coach") as CoachPanel).data = {
@@ -533,7 +532,7 @@ export class GoApp extends HTMLElement {
       c.innerHTML = `
         <button id="pass" ${mine ? "" : "disabled"}>パス</button>
         <button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>
-        ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💡 先生に聞く</button>` : ""}
+        ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💬 先生に聞く</button>` : ""}
         <button id="resign" class="danger">投了</button>`;
       const ask = c.querySelector("#ask") as HTMLElement | null;
       if (ask && learn) ask.onclick = () => void learn.hint();

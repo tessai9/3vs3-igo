@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Game } from "../src/shared/game.ts";
-import { describeMove, gradeMove, placeName } from "../src/shared/coach.ts";
+import { adviceTalk, areaName, describeMove, gradeMove, intentOf, placeName, planTalk } from "../src/shared/coach.ts";
 import { Room } from "../src/shared/room.ts";
 import type { RoomView, ServerMsg } from "../src/shared/protocol.ts";
 
@@ -121,8 +121,17 @@ test("相手が打ってもピンが残るのは keepPinsOnOpponentMove のと�
     room.handle("a", { t: "pin", point: 10 });
     room.handle("b", { t: "move", point: 80 });
     assert.equal(room.teamPins(1).length, keep ? 1 : 0);
-    room.cpuPin(1, 30);
-    assert.equal(room.teamPins(1).at(-1)?.by, "CPU");
     room.dispose();
   }
+});
+
+test("先生の方針は場所をピンポイントで言わず、エリアと狙いと調子で話す", () => {
+  const g = new Game(9);
+  assert.equal(areaName(9, [g.idx(4, 4), g.idx(7, 4)]), "中央から右辺にかけて");
+  assert.equal(areaName(9, [g.idx(1, 1)]), "左上の隅");
+  assert.equal(planTalk("中央から右辺にかけて", "territory", 0.8), "リードしているので、中央から右辺にかけて、じっくり地を広げていきます。");
+  assert.equal(planTalk("右辺", "capture", 0.3), "少し苦しいので、右辺の相手の石を強気に取りに行きます。");
+  assert.equal(intentOf(["相手の石を2子取る"]), "capture");
+  assert.equal(intentOf(["相手の石をアタリにする"]), "attack");
+  assert.match(adviceTalk("左下の隅", "corner"), /左下の隅がまだ空いています/);
 });

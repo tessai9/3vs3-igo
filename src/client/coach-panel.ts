@@ -47,12 +47,12 @@ export class CoachPanel extends HTMLElement {
             <span class="g ${r.grade}">${GRADE_LABEL[r.grade]}</span>
             <span class="loss">${loss}</span>
             <span class="wr">黒の勝率 ${Math.round(r.winAfter * 100)}%</span>
-            ${r.hinted ? `<span class="hinted">ヒントあり</span>` : ""}
+            ${r.hinted ? `<span class="hinted">助言あり</span>` : ""}
           </button>`;
         })
         .join("");
       review = `<section class="review">
-        <h3>振り返り <small>手を選ぶと、その局面と先生のおすすめ(◎)を盤に出します</small></h3>
+        <h3>振り返り <small>手を選ぶと、その局面と先生ならどこに打ったか(◎)を盤に出します</small></h3>
         ${graph(d.reviews)}
         <div class="rows">${rows}</div>
         ${d.selected !== null ? `<button class="back" data-move="">最後の局面に戻る</button>` : ""}
@@ -67,7 +67,7 @@ export class CoachPanel extends HTMLElement {
       <div class="head">
         <h2>先生</h2>
         <span class="state">${state}</span>
-        <label><input type="checkbox" id="auto" ${d.autoHint ? "checked" : ""}> 毎手ヒントを出す</label>
+        <label><input type="checkbox" id="auto" ${d.autoHint ? "checked" : ""}> 毎手、先生が方針を話す</label>
       </div>
       ${review}
       <ul class="msgs">${msgs}</ul>`;

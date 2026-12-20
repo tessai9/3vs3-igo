@@ -97,15 +97,6 @@ export class Room {
     return [...this.pins[color].values()];
   }
 
-  /** CPU席(先生)がピンを立てる。point が null なら外す */
-  cpuPin(seat: number, point: number | null) {
-    if (this.status !== "playing") return;
-    const team = this.pins[seatColor(seat)];
-    const key = `cpu:${seat}`;
-    if (point === null) team.delete(key);
-    else team.set(key, { point, by: this.seatName(seat) });
-    this.broadcast();
-  }
 
   get playerCount() {
     return this.players.size;

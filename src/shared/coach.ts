@@ -95,3 +95,90 @@ export function placeName(size: number, point: number): string {
 
 /** 対局者の色から見た勝率に直す(search の winrate は手番側から見た値) */
 export const winrateFor = (game: Game, winrateToPlay: number, color: Color) => (game.toPlay === color ? winrateToPlay : 1 - winrateToPlay);
+
+// ---- 先生の方針の話し方(打つ場所はピンポイントで言わず、エリアと狙いだけ伝える) ----
+
+export type Intent = "capture" | "save" | "attack" | "reduce" | "territory" | "corner" | "endgame" | "pass";
+
+/** describeMove の言葉から、大まかな狙いに分ける */
+export function intentOf(reasons: string[]): Intent {
+  const has = (s: string) => reasons.some((r) => r.includes(s));
+  if (has("パス")) return "pass";
+  if (has("取る")) return "capture";
+  if (has("逃げる")) return "save";
+  if (has("アタリにする") || has("切り離す")) return "attack";
+  if (has("迫って")) return "reduce";
+  if (has("1線")) return "endgame";
+  if (has("隅を占める")) return "corner";
+  return "territory";
+}
+
+const AREA_WORD: Record<string, string> = { 右: "右辺", 左: "左辺", 上: "上辺", 下: "下辺", 中央: "中央" };
+
+/** いくつかの点を「中央から右辺にかけて」のような言い方にする */
+export function areaName(size: number, points: number[]): string {
+  const names: string[] = [];
+  for (const p of points) {
+    const n = placeName(size, p);
+    const w = AREA_WORD[n] ?? `${n}の隅`;
+    if (!names.includes(w)) names.push(w);
+  }
+  if (names.length === 0) return "盤全体";
+  if (names.length === 1) return names[0];
+  return `${names[0]}から${names[1]}にかけて`;
+}
+
+/** 形勢(自分たちの勝率)から、打ち方の調子を決める */
+export function toneOf(winrate: number): "steady" | "bold" | "normal" {
+  return winrate >= 0.65 ? "steady" : winrate <= 0.4 ? "bold" : "normal";
+}
+
+/**
+ * 先生が自分の番に言う方針。例) 「少し苦しいので、中央から右辺にかけて強気に相手の石を攻めます」
+ * area は候補手のエリア、intent は一番の候補の狙い、winrate は先生たち(手番側)の勝率
+ */
+export function planTalk(area: string, intent: Intent, winrate: number): string {
+  const tone = toneOf(winrate);
+  const pre = tone === "steady" ? "リードしているので、" : tone === "bold" ? "少し苦しいので、" : "";
+  const how = tone === "steady" ? "じっくり" : tone === "bold" ? "強気に" : "";
+  switch (intent) {
+    case "pass":
+      return "もう打つ所はなさそうです。パスします。";
+    case "capture":
+      return `${pre}${area}の相手の石を${how}取りに行きます。`;
+    case "save":
+      return `${area}の味方の石が危ないので、まず助けます。`;
+    case "attack":
+      return `${pre}${area}の相手の石を${how}攻めます。`;
+    case "reduce":
+      return `${pre}${area}の相手の勢力を${how}削りに行きます。`;
+    case "endgame":
+      return `${area}の境界を${how}決めていきます。`;
+    case "corner":
+      return `まずは${area}を押さえます。`;
+    default:
+      return `${pre}${area}${area.endsWith("かけて") ? "、" : "で"}${how}地を広げていきます。`;
+  }
+}
+
+/** あなたへの助言。どこに打つかは言わず、どのあたりで何を考えるとよいかだけ */
+export function adviceTalk(area: string, intent: Intent): string {
+  switch (intent) {
+    case "pass":
+      return "もう大きな所は残っていなさそうです。";
+    case "capture":
+      return `${area}に、取れそうな相手の石がありますよ。`;
+    case "save":
+      return `${area}の味方の石が危ないかもしれません。`;
+    case "attack":
+      return `${area}の相手の石を攻めるチャンスです。`;
+    case "reduce":
+      return `${area}の相手の勢力が大きくなりそうです。削りたいところですね。`;
+    case "endgame":
+      return `${area}の境界がまだ決まっていません。`;
+    case "corner":
+      return `${area}がまだ空いています。`;
+    default:
+      return `${area}が広く空いています。地を広げたい場面です。`;
+  }
+}

@@ -3,7 +3,7 @@
 import { BLACK, Game } from "../shared/game.js";
 import { cpuMove } from "../shared/cpu.js";
 import { search, type Evaluator, type SearchResult } from "../shared/nn.js";
-import { describeMove, gradeMove, placeName, type Grade } from "../shared/coach.js";
+import { adviceTalk, areaName, describeMove, gradeMove, intentOf, planTalk, toneOf, type Grade } from "../shared/coach.js";
 import { Room } from "../shared/room.js";
 import type { ServerMsg } from "../shared/protocol.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
@@ -48,20 +48,12 @@ export interface ReviewEntry {
   hinted: boolean;
 }
 
-export interface Mark {
-  point: number;
-  label: string;
-  kind: "best" | "played";
-}
-
 type Analysis = SearchResult;
 
 export class LearnSession {
   readonly room: Room;
   messages: CoachMsg[] = [];
   reviews: ReviewEntry[] = [];
-  /** 対局中の盤に出す印(直前のあなたの手に対する「こっちが良かった」) */
-  marks: Mark[] = [];
   autoHint = false;
   oppLevel: OppLevel = "easy";
   aiState: "loading" | "ready" | "none" = "loading";
@@ -130,13 +122,12 @@ export class LearnSession {
     this.gameNo++;
     this.messages = [];
     this.reviews = [];
-    this.marks = [];
     this.cache.clear();
     this.pendingTeacherMsg.clear();
     this.hintedAt.clear();
     this.hintShownAt = -1;
     this.say(0, "よろしくお願いします。あなたが黒1、私たち2人が黒2・黒3を打ちます。");
-    this.say(1, "迷ったら「先生に聞く」を押してください。打った手には一言ずつ感想を言いますね。ピンを立ててくれたら、私たちの番で参考にします。");
+    this.say(1, "迷ったら「先生に聞く」で、今どのあたりが大事かをお話しします。打つ場所はあなたが決めてくださいね。ピンを立ててくれたら、私たちの番で参考にします。");
   }
 
   // ---- 解析 ----
@@ -186,32 +177,37 @@ export class LearnSession {
 
   // ---- ヒント ----
 
-  /** 「先生に聞く」: 先生がおすすめの場所にピンを立てる */
+  /** 「先生に聞く」: 打つ場所は言わず、どのあたりで何を考えるとよいかを話す */
   async hint() {
     const before = this.room.gameClone();
     const moveCount = before.moves.length;
     if (this.room.turnSeat() !== STUDENT_SEAT) return;
-    if (!this.teacherEval) return this.say(-1, "AIが使えないので、ヒントは出せません。");
+    if (!this.teacherEval) return this.say(-1, "AIが使えないので、先生は助言できません。");
     this.hintedAt.add(moveCount);
     this.hintShownAt = moveCount;
     const a = await this.analyze(before);
     // 待っている間に打たれていたら出さない
     if (!a || this.room.gameClone().moves.length !== moveCount) return;
-    const [first, second] = a.candidates;
-    if (!first) return;
-    if (first.move === null) {
-      this.say(0, "もう打つ所はなさそうです。パスして終局しましょう。");
-      return;
-    }
-    this.room.cpuPin(TEACHER_SEATS[0], first.move);
-    this.say(0, `${placeName(before.size, first.move)}の「森」のピンがおすすめです。${join(describeMove(before, first.move))}。`);
-    const bw = LearnSession.bestWin(a);
-    if (second && second.move !== null && second.visits >= first.visits / 4 && second.winrate !== null && bw - second.winrate < 0.06) {
-      this.room.cpuPin(TEACHER_SEATS[1], second.move);
-      this.say(1, `「林」のピンも良い手です。${join(describeMove(before, second.move))}。`);
-    } else {
-      this.say(1, `ここは森先生の所が一番大事そうです。`);
-    }
+    const best = LearnSession.bestMove(a);
+    const intent = intentOf(describeMove(before, best));
+    this.say(0, adviceTalk(LearnSession.areaOf(before, a), intent));
+    const tone = toneOf(a.winrate);
+    this.say(
+      1,
+      tone === "steady"
+        ? "今はこちらがリードしています。無理せず、じっくりいきましょう。"
+        : tone === "bold"
+          ? "少し苦しい形勢です。多少強気にいってもいいですよ。"
+          : "形勢は互角くらいです。",
+    );
+  }
+
+  /** 先生が考えている候補手の広がりを、エリアの言葉にする */
+  private static areaOf(game: Game, a: Analysis): string {
+    const cs = a.candidates.filter((c) => c.move !== null);
+    const top = cs[0]?.visits ?? 0;
+    const pts = cs.filter((c, i) => i === 0 || c.visits >= Math.max(2, top / 3)).slice(0, 3).map((c) => c.move!);
+    return areaName(game.size, pts);
   }
 
   // ---- CPU(先生と相手) ----
@@ -254,15 +250,15 @@ export class LearnSession {
       const ok = w !== null && LearnSession.bestWin(a) - w < 0.08;
       if (ok) {
         move = studentPin.point;
-        text = `ピンの所、いい提案です! そこに打ちます。${join(describeMove(game, move))}。`;
+        text = `ピンの所、いい提案です! そこに打ちます。`;
       } else {
         text =
           best === null
             ? "ピンありがとう。でも、もう打つ所は無いのでパスします。"
-            : `ピンの所も考えましたが、今は${placeName(game.size, best)}の方が大事です。${join(describeMove(game, best))}。`;
+            : `ピンの所も考えましたが、今は${LearnSession.areaOf(game, a)}を優先します。`;
       }
     } else {
-      text = best === null ? "打つ所が無いのでパスします。" : `${placeName(game.size, best)}に打ちます。${join(describeMove(game, best))}。`;
+      text = planTalk(LearnSession.areaOf(game, a), intentOf(describeMove(game, best)), a.winrate);
     }
     this.pendingTeacherMsg.set(game.moves.length, { teacher, text });
     return move;
@@ -273,14 +269,12 @@ export class LearnSession {
   private onMove(before: Game, seat: number, point: number | null) {
     const idx = before.moves.length;
     if (TEACHER_SEATS.includes(seat)) {
-      this.marks = [];
       const m = this.pendingTeacherMsg.get(idx);
       this.pendingTeacherMsg.delete(idx);
       if (m) this.say(m.teacher, m.text, { moveIndex: idx });
       return;
     }
     if (seat !== STUDENT_SEAT) return;
-    this.marks = [];
     void this.review(before, point);
   }
 
@@ -320,28 +314,26 @@ export class LearnSession {
     this.reviews.push(entry);
 
     const teacher = this.reviewTurn++ % 2;
-    const where = best === null ? "パス" : `${placeName(before.size, best)}の◎`;
+    // 対局中は正解の場所を盤に出さない。エリアと狙いだけ言葉で伝える(正確な場所は終局後の振り返りで)
+    const area = LearnSession.areaOf(before, a);
+    const advice = adviceTalk(area, intentOf(bestReasons));
     const pass = point === null;
     let text: string;
     switch (grade) {
       case "best":
-        text = pass ? "パスで正解です。" : `ぴったりです! 先生も同じ所を考えていました。${join(reasons)}。`;
+        text = pass ? "パスで正解です。" : `ぴったりです! 先生も同じことを考えていました。`;
         break;
       case "good":
-        text = `いい手です。${pass ? "" : join(reasons) + "。"}`;
+        text = `いい手です。${pass ? "" : join(reasons) + "、という狙いが良いですね。"}`;
         break;
       case "ok":
-        text = `まずまずです。${where}も考えてみてください(${join(bestReasons)})。`;
+        text = `まずまずです。ただ、${area}も気にしてみてください。`;
         break;
       case "dubious":
-        text = `少し疑問です。${where}の方が良かったかもしれません。${join(bestReasons)}。`;
+        text = `少し疑問です。${advice}`;
         break;
       default:
-        text = `ここは${where}が大事でした。${join(bestReasons)}。${reasons.includes("ただし打った石がアタリになる") ? "打った石がアタリになっている点にも注意しましょう。" : ""}`;
-    }
-    if (grade !== "best" && grade !== "good" && best !== null) {
-      // 次の手が打たれるまで、盤に「こっちが良かった」印を出す
-      if (this.room.gameClone().moves.length <= idx + 2) this.marks = [{ point: best, label: "◎", kind: "best" }];
+        text = `もっと急ぐ所がありました。${advice}${reasons.includes("ただし打った石がアタリになる") ? "打った石がアタリになっている点にも注意しましょう。" : ""}`;
     }
     this.say(teacher, text, { grade, moveIndex: idx });
   }
