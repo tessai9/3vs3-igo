@@ -32,16 +32,23 @@ export interface RoomSnapshot {
   seats: { name: string; key: string | null }[];
 }
 
-/** 空席のCPU。null はパス。非同期でもよい(ブラウザのAIなど) */
-export type CpuPlayer = (game: Game) => number | null | Promise<number | null>;
+/** 空席のCPU。null はパス。非同期でもよい(ブラウザのAIなど)。seat はどの席の代わりに打つか */
+export type CpuPlayer = (game: Game, seat: number) => number | null | Promise<number | null>;
 
 export interface RoomOptions {
+  /** 一手の持ち時間。0 なら無制限(教育モード) */
   moveSeconds?: number;
   /** CPUが打つまでの最低待ち時間 */
   cpuDelayMs?: number;
   cpu?: CpuPlayer;
   /** 盤面・席・状態が変わるたびに呼ばれる(保存用) */
   onChange?: () => void;
+  /** CPU席に出す名前(席の添字ごと。教育モードの「先生」など)。無ければ "CPU" */
+  cpuNames?: (string | undefined)[];
+  /** 打ち手が決まった直後に呼ばれる(打つ前の局面・席・手)。教育モードの講評用 */
+  onMove?: (before: Game, seat: number, point: number | null) => void;
+  /** 相手チームが打ってもピンを消さない(教育モード: 相手の番に立てたピンを先生が見られるように) */
+  keepPinsOnOpponentMove?: boolean;
 }
 
 const SEAT_COUNT = TEAM_SIZE * 2;
@@ -65,6 +72,9 @@ export class Room {
   private readonly cpuDelayMs: number;
   private readonly cpu: CpuPlayer;
   private readonly onChange: (() => void) | undefined;
+  private readonly cpuNames: (string | undefined)[];
+  private readonly onMove: RoomOptions["onMove"];
+  private readonly keepPins: boolean;
 
   constructor(id: string, opts: RoomOptions = {}) {
     this.id = id;
@@ -72,6 +82,29 @@ export class Room {
     this.cpuDelayMs = opts.cpuDelayMs ?? 700;
     this.cpu = opts.cpu ?? ((g) => cpuMove(g));
     this.onChange = opts.onChange;
+    this.cpuNames = opts.cpuNames ?? [];
+    this.onMove = opts.onMove;
+    this.keepPins = !!opts.keepPinsOnOpponentMove;
+  }
+
+  /** 今の局面のコピー(教育モードの解析用) */
+  gameClone(): Game {
+    return this.game.clone();
+  }
+
+  /** そのチームに今立っているピン */
+  teamPins(color: Color): Pin[] {
+    return [...this.pins[color].values()];
+  }
+
+  /** CPU席(先生)がピンを立てる。point が null なら外す */
+  cpuPin(seat: number, point: number | null) {
+    if (this.status !== "playing") return;
+    const team = this.pins[seatColor(seat)];
+    const key = `cpu:${seat}`;
+    if (point === null) team.delete(key);
+    else team.set(key, { point, by: this.seatName(seat) });
+    this.broadcast();
   }
 
   get playerCount() {
@@ -196,27 +229,31 @@ export class Room {
     this.result = null;
     this.clearPins();
     this.log = [];
-    this.addLog(`${size}路で対局開始(コミ${this.game.komi}目、一手${this.moveMs / 1000}秒)`);
+    this.addLog(`${size}路で対局開始(コミ${this.game.komi}目、${this.moveMs > 0 ? `一手${this.moveMs / 1000}秒` : "時間無制限"})`);
   }
 
   private seatName(seat: number) {
-    return this.seats[seat].name || `CPU`;
+    return this.seats[seat].name || this.cpuNames[seat] || `CPU`;
   }
 
   /** エラーがあれば文言を返す */
   private doMove(seat: number, point: number): string | null {
+    const before = this.onMove ? this.game.clone() : null;
     const r = this.game.play(point);
     if (!r.ok) {
       return { occupied: "そこには石があります", suicide: "自殺手は打てません", ko: "コウなのですぐには取り返せません", out_of_range: "盤の外です", ended: "終局しています" }[r.reason];
     }
-    this.clearPins();
+    this.clearPinsAfterMove(seat);
+    if (before) this.onMove!(before, seat, point);
     if (r.move.captured.length) this.addLog(`${this.seatName(seat)}(${colorName(seatColor(seat))})が${r.move.captured.length}子取りました`);
     return null;
   }
 
   private doPass(seat: number, timeout: boolean) {
+    const before = this.onMove ? this.game.clone() : null;
     this.game.pass();
-    this.clearPins();
+    if (before) this.onMove!(before, seat, null);
+    this.clearPinsAfterMove(seat);
     this.addLog(`${this.seatName(seat)}(${colorName(seatColor(seat))})が${timeout ? "時間切れで" : ""}パス`);
     if (this.game.ended) this.finish("pass");
   }
@@ -294,7 +331,9 @@ export class Room {
     if (this.lastScheduled === key) return;
     this.lastScheduled = key;
     this.stopTimers();
-    if (human) {
+    if (human && this.moveMs <= 0) {
+      this.deadline = null;
+    } else if (human) {
       this.deadline = Date.now() + this.moveMs;
       this.timer = setTimeout(() => {
         if (this.status !== "playing" || this.game.moves.length !== moveIndex) return;
@@ -312,7 +351,7 @@ export class Room {
         if (!stillMyTurn()) return;
         let p: number | null;
         try {
-          p = await this.cpu(game.clone());
+          p = await this.cpu(game.clone(), seat);
         } catch {
           p = cpuMove(game);
         }
@@ -341,6 +380,11 @@ export class Room {
     this.stopTimers();
   }
 
+  private clearPinsAfterMove(seat: number) {
+    if (this.keepPins) this.pins[seatColor(seat)].clear();
+    else this.clearPins();
+  }
+
   private clearPins() {
     this.pins[BLACK].clear();
     this.pins[WHITE].clear();
@@ -363,7 +407,7 @@ export class Room {
       seats: this.seats.map((s, i) => ({
         color: seatColor(i),
         index: i % TEAM_SIZE,
-        name: s.name || "CPU",
+        name: s.name || this.cpuNames[i] || "CPU",
         kind: s.name ? "human" : "cpu",
         online: !!s.playerId,
       })),

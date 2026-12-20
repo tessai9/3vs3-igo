@@ -64,6 +64,11 @@ export class GoLobby extends HTMLElement {
           <p>あなた + CPU5人。通信なしでブラウザだけで動きます。</p>
           <a class="button" href="?local">CPUと打つ</a>
         </section>
+        <section>
+          <h2>先生と学ぶ</h2>
+          <p>あなた + 先生2人のチームでCPUと対局。ヒントのピン、一手ごとの講評、終局後の振り返りつき。</p>
+          <a class="button" href="?learn">先生と打つ</a>
+        </section>
       </div>`;
     this.$("#quick").addEventListener("click", () => this.quickMatch());
     this.$("#create").addEventListener("click", () => this.createRoom());

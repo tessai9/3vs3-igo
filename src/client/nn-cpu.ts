@@ -28,7 +28,15 @@ function loadOrt(): Promise<typeof Ort> {
 }
 
 const evaluators = new Map<string, Promise<Evaluator>>();
-function loadEvaluator(model: string): Promise<Evaluator> {
+/** 同じセッションで推論を同時に走らせないための順番待ち(教育モードでは先生の解析とCPUの読みが重なる) */
+let queue: Promise<unknown> = Promise.resolve();
+function serial<T>(f: () => Promise<T>): Promise<T> {
+  const r = queue.then(f, f);
+  queue = r.catch(() => {});
+  return r;
+}
+
+export function loadEvaluator(model: string): Promise<Evaluator> {
   let p = evaluators.get(model);
   if (!p) {
     p = (async () => {
@@ -38,10 +46,12 @@ function loadEvaluator(model: string): Promise<Evaluator> {
         graphOptimizationLevel: "all",
       });
       const raw: RawNet = async (bin, global, n) => {
-        const r = await session.run({
-          bin: new ort.Tensor("float32", bin, [1, NUM_SPATIAL, n, n]),
-          global: new ort.Tensor("float32", global, [1, NUM_GLOBAL]),
-        });
+        const r = await serial(() =>
+          session.run({
+            bin: new ort.Tensor("float32", bin, [1, NUM_SPATIAL, n, n]),
+            global: new ort.Tensor("float32", global, [1, NUM_GLOBAL]),
+          }),
+        );
         return {
           policy: r.policy.data as Float32Array,
           value: r.value.data as Float32Array,
