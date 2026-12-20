@@ -182,3 +182,128 @@ export function adviceTalk(area: string, intent: Intent): string {
       return `${area}が広く空いています。地を広げたい場面です。`;
   }
 }
+
+// ---- 反省会(終局後の振り返り)のコメント ----
+
+export interface MistakeInput {
+  size: number;
+  grade: Grade;
+  /** あなたの手(null はパス)とその狙い */
+  played: number | null;
+  playedReasons: string[];
+  /** 先生の最善手とその狙い */
+  best: number | null;
+  bestReasons: string[];
+  /** あなたの手のあと、相手がいちばん打ちたい手とその狙い(相手目線) */
+  reply: { point: number; reasons: string[] } | null;
+  /** あなたの手を打った後 / 最善手を打った後 の所有の見込み(あなたの色から見て -1〜1) */
+  ownPlayed?: ArrayLike<number>;
+  ownBest?: ArrayLike<number>;
+}
+
+/** 最善手と比べて、あなたの地(所有)がどのあたりで何目くらい減ったか */
+export function ownershipLoss(size: number, ownPlayed: ArrayLike<number>, ownBest: ArrayLike<number>): { area: string; points: number } | null {
+  const diffs: { p: number; d: number }[] = [];
+  let total = 0;
+  for (let p = 0; p < size * size; p++) {
+    const d = ownBest[p] - ownPlayed[p];
+    total += d;
+    if (d > 0.3) diffs.push({ p, d });
+  }
+  if (diffs.length === 0 || total < 1.5) return null;
+  diffs.sort((a, b) => b.d - a.d);
+  return { area: areaName(size, diffs.slice(0, 3).map((x) => x.p)), points: Math.round(total) };
+}
+
+const REPLY_EFFECT: Record<Intent, (area: string) => string> = {
+  capture: (a) => `相手に${a}の石を取られやすくなり`,
+  attack: (a) => `相手に${a}の石を攻められやすくなり`,
+  reduce: (a) => `相手に${a}へ踏み込まれやすくなり`,
+  territory: (a) => `相手が${a}に展開しやすくなり`,
+  corner: (a) => `相手に${a}を先に押さえられ`,
+  save: (a) => `相手に${a}の弱い石を助ける余裕を与え`,
+  endgame: (a) => `相手に${a}の境界を先に決められ`,
+  pass: () => `相手に楽をさせ`,
+};
+
+const BEST_EFFECT: Record<Intent, string> = {
+  capture: "石を取って形勢をはっきり良くします",
+  attack: "相手の石を弱くして、主導権を握れます",
+  reduce: "相手の勢力を抑え、あとの中盤で活きます",
+  territory: "地を広げつつ、あとの中盤の足場になります",
+  corner: "隅の地を確保し、あとの戦いの足場になります",
+  save: "弱い石を先に安定させ、あとの戦いが楽になります",
+  endgame: "ヨセで確実に得をします",
+  pass: "無理をせず終局に向かえます",
+};
+
+/** 「この手は相手が中央に展開しやすくなり、悪手です。最善手は中央へのノビを防ぎ、あとの中盤で活きます」くらいの解説 */
+export function explainMove(m: MistakeInput): string {
+  if (m.grade === "best") return `最善です。${m.playedReasons.join("、")}という狙いどおりの一手でした。`;
+  if (m.grade === "good") return `好手です。${m.playedReasons.join("、")}という狙いが良い手でした。`;
+
+  // この手の問題
+  let why: string;
+  if (m.played !== null && m.playedReasons.includes("ただし打った石がアタリになる")) why = "打った石がアタリになり、相手に取られやすくなり";
+  else if (m.reply) why = REPLY_EFFECT[intentOf(m.reply.reasons)](areaName(m.size, [m.reply.point]));
+  else why = "あまり大きくない所に打ってしまい";
+  const loss = m.ownPlayed && m.ownBest ? ownershipLoss(m.size, m.ownPlayed, m.ownBest) : null;
+  // 所有の見込みは粗いので、大きすぎる数字は「大きく」とだけ言う
+  const lossText = !loss || loss.points < 2 ? "" : loss.points > 10 ? `、${loss.area}で大きく損をして` : `、${loss.area}でおよそ${loss.points}目損をして`;
+  const first = `${m.played === null ? "このパスは" : "この手は"}${why}${lossText}、${GRADE_LABEL[m.grade]}です。`;
+
+  // 最善手の良さ
+  if (m.best === null) return `${first}最善はパスでした。`;
+  const intent = intentOf(m.bestReasons);
+  const area = areaName(m.size, [m.best]);
+  const prevents = m.reply && m.reply.point === m.best ? "相手が打ちたい所を先に打って防ぎ、" : "";
+  const what = m.bestReasons.filter((r) => !r.startsWith("ただし")).join("、");
+  return `${first}最善手は${area}で、${prevents}${what ? what + "。" : ""}${BEST_EFFECT[intent]}。`;
+}
+
+export interface SummaryMove {
+  moveIndex: number;
+  grade: Grade;
+  loss: number;
+  /** 悪かった手で、相手に許したこと(explainMove と同じ分類)。自分の石がアタリになったときは "self-atari" */
+  problem?: Intent | "self-atari";
+}
+
+/** 反省会の総評。序盤・中盤・終盤の出来と、次に意識すること */
+export function summarize(moves: SummaryMove[], totalMoves: number): string {
+  if (moves.length === 0) return "";
+  const good = moves.filter((m) => m.grade === "best" || m.grade === "good").length;
+  const bad = moves.filter((m) => m.grade === "dubious" || m.grade === "bad").length;
+  const parts: string[] = [`あなたの${moves.length}手のうち、最善・好手が${good}手、疑問手・悪手が${bad}手でした。`];
+
+  // 序盤・中盤・終盤で平均の損を比べる
+  const phases = ["序盤", "中盤", "終盤"].map((name, i) => {
+    const ms = moves.filter((m) => Math.min(2, Math.floor((m.moveIndex / Math.max(1, totalMoves)) * 3)) === i);
+    return { name, n: ms.length, avg: ms.length ? ms.reduce((s, m) => s + m.loss, 0) / ms.length : 0 };
+  });
+  const played = phases.filter((p) => p.n > 0);
+  if (played.length >= 2) {
+    const best = played.reduce((a, b) => (b.avg < a.avg ? b : a));
+    const worst = played.reduce((a, b) => (b.avg > a.avg ? b : a));
+    if (worst.avg - best.avg > 0.04) parts.push(`${best.name}は安定していましたが、${worst.name}で形勢を落としやすかったようです。`);
+    else parts.push("最初から最後まで、打ち方にむらが少なかったです。");
+  }
+
+  // よくあった失敗から、次に意識すること
+  const probs = moves.filter((m) => (m.grade === "dubious" || m.grade === "bad") && m.problem).map((m) => m.problem!);
+  const count = new Map<string, number>();
+  for (const p of probs) count.set(p, (count.get(p) ?? 0) + 1);
+  const top = [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const advice: Record<string, string> = {
+    "self-atari": "打った石の逃げ道(ダメ)がいくつ残るか、打つ前に数えてみましょう。",
+    capture: "自分の石のダメが減っていないか、ときどき確かめましょう。",
+    attack: "自分の弱い石を先に守ると、攻められにくくなります。",
+    reduce: "自分の模様の入り口を先に閉じることを意識しましょう。",
+    territory: "相手が広げたい所はどこか、打つ前に考えてみましょう。",
+    corner: "序盤は隅、次に辺、最後に中央の順を意識しましょう。",
+    endgame: "終盤は、境界の大きい所から順に打っていきましょう。",
+  };
+  if (bad === 0) parts.push("大きなミスはありませんでした。この調子です!");
+  else parts.push(`次は、${advice[top ?? ""] ?? "大きい所はどこか、打つ前に盤全体を見渡してみましょう。"}`);
+  return parts.join("");
+}

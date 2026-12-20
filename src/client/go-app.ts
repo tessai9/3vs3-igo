@@ -489,6 +489,8 @@ export class GoApp extends HTMLElement {
         status: r.status,
         messages: learn.messages,
         reviews: learn.reviews,
+        summary: learn.summary,
+        reviewing: learn.reviewing,
         autoHint: learn.autoHint,
         thinking: learn.thinking,
         aiState: learn.aiState,
