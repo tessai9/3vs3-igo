@@ -3,7 +3,7 @@
 import { BLACK, Game } from "../shared/game.js";
 import { cpuMove } from "../shared/cpu.js";
 import { search, type Evaluator, type SearchResult } from "../shared/nn.js";
-import { adviceTalk, areaName, describeMove, gradeMove, intentOf, planTalk, toneOf, type Grade } from "../shared/coach.js";
+import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, planTalk, summarize, toneOf, type Grade, type Intent, type MistakeInput } from "../shared/coach.js";
 import { Room } from "../shared/room.js";
 import type { ServerMsg } from "../shared/protocol.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
@@ -46,6 +46,10 @@ export interface ReviewEntry {
   reasons: string[];
   bestReasons: string[];
   hinted: boolean;
+  /** 反省会での解説 */
+  detail?: string;
+  /** 相手に許したこと(総評用) */
+  problem?: Intent | "self-atari";
 }
 
 type Analysis = SearchResult;
@@ -59,6 +63,10 @@ export class LearnSession {
   aiState: "loading" | "ready" | "none" = "loading";
   /** 解析中か(先生が考え中の表示用) */
   thinking = false;
+  /** 反省会の解説を書いている途中か */
+  reviewing = false;
+  /** 反省会の総評 */
+  summary = "";
   onUpdate: () => void = () => {};
 
   private nextId = 1;
@@ -122,6 +130,8 @@ export class LearnSession {
     this.gameNo++;
     this.messages = [];
     this.reviews = [];
+    this.summary = "";
+    this.reviewing = false;
     this.cache.clear();
     this.pendingTeacherMsg.clear();
     this.hintedAt.clear();
@@ -338,18 +348,59 @@ export class LearnSession {
     this.say(teacher, text, { grade, moveIndex: idx });
   }
 
+  /** 反省会: 終局後に、良くなかった手を読み直して解説を付け、総評を書く */
   private async finishReview() {
     const gameNo = this.gameNo;
-    // 終局直前の講評がまだ読み中なら少し待つ
+    // 終局直前の講評がまだ読み中なら待つ
     await Promise.all(this.cache.values());
     await new Promise((r) => setTimeout(r, 50));
     if (gameNo !== this.gameNo || this.reviews.length === 0) return;
-    const count = (g: Grade) => this.reviews.filter((r) => r.grade === g).length;
-    const good = count("best") + count("good");
-    const worst = this.reviews.filter((r) => r.grade === "dubious" || r.grade === "bad").sort((a, b) => b.loss - a.loss)[0];
-    this.say(0, `おつかれさまでした。あなたの${this.reviews.length}手のうち、${good}手が最善か好手でした。`);
-    if (worst) this.say(1, `いちばん惜しかったのは${worst.moveIndex + 1}手目です。下の振り返りから盤面を見直してみましょう。`, { moveIndex: worst.moveIndex });
-    else this.say(1, "大きなミスはありませんでした。すばらしい!");
+    this.reviewing = true;
+    this.say(0, "おつかれさまでした。反省会をしましょう。先生たちで振り返りを書いています…");
+    const total = this.room.snapshot().moves.length;
+    // 損の大きい順に、詳しい解説を付ける(読み直しは時間がかかるので最大6手)
+    const targets = this.reviews.filter((r) => r.grade === "ok" || r.grade === "dubious" || r.grade === "bad").sort((a, b) => b.loss - a.loss).slice(0, 6);
+    for (const r of this.reviews) if (!targets.includes(r)) r.detail = explainMove(this.mistakeInput(r, null, null, null));
+    for (const r of targets) {
+      const before = this.positionAt(r.moveIndex);
+      const afterPlayed = before.clone();
+      if (r.point === null) afterPlayed.pass();
+      else afterPlayed.play(r.point);
+      const ap = await this.analyze(afterPlayed);
+      let ab: Analysis | null = null;
+      if (r.best !== null && r.best !== r.point) {
+        const afterBest = before.clone();
+        afterBest.play(r.best);
+        ab = await this.analyze(afterBest);
+      }
+      if (gameNo !== this.gameNo) return;
+      const reply = ap ? LearnSession.bestMove(ap) : null;
+      const replyInfo = reply !== null ? { point: reply, reasons: describeMove(afterPlayed, reply) } : null;
+      r.problem = r.reasons.includes("ただし打った石がアタリになる") ? "self-atari" : replyInfo ? intentOf(replyInfo.reasons) : undefined;
+      r.detail = explainMove(this.mistakeInput(r, replyInfo, ap, ab));
+      this.onUpdate();
+    }
+    this.reviewing = false;
+    this.summary = summarize(this.reviews, total);
+    this.say(1, `総評: ${this.summary}`);
+    const worst = targets.filter((r) => r.grade === "dubious" || r.grade === "bad")[0];
+    if (worst) this.say(0, `いちばん惜しかったのは${worst.moveIndex + 1}手目です。${worst.detail ?? ""}`, { moveIndex: worst.moveIndex, grade: worst.grade });
+  }
+
+  private mistakeInput(r: ReviewEntry, reply: MistakeInput["reply"], ap: Analysis | null, ab: Analysis | null): MistakeInput {
+    // 打った後はどちらも白番なので、所有を黒(あなた)から見た値に直す
+    const black = (a: Analysis | null) => (a ? Array.from(a.ownership, (v) => -v) : undefined);
+    return {
+      size: this.room.snapshot().size,
+      grade: r.grade,
+      played: r.point,
+      playedReasons: r.reasons,
+      best: r.best,
+      bestReasons: r.bestReasons,
+      reply,
+      ownPlayed: black(ap),
+      ownBest: black(ab),
+    };
   }
 
   private say(teacher: number, text: string, extra: Partial<CoachMsg> = {}) {

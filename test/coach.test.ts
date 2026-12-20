@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Game } from "../src/shared/game.ts";
-import { adviceTalk, areaName, describeMove, gradeMove, intentOf, placeName, planTalk } from "../src/shared/coach.ts";
+import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, ownershipLoss, placeName, planTalk, summarize } from "../src/shared/coach.ts";
 import { Room } from "../src/shared/room.ts";
 import type { RoomView, ServerMsg } from "../src/shared/protocol.ts";
 
@@ -134,4 +134,50 @@ test("先生の方針は場所をピンポイントで言わず、エリアと�
   assert.equal(intentOf(["相手の石を2子取る"]), "capture");
   assert.equal(intentOf(["相手の石をアタリにする"]), "attack");
   assert.match(adviceTalk("左下の隅", "corner"), /左下の隅がまだ空いています/);
+});
+
+test("反省会: 悪手の解説は、相手に何を許したかと最善手が何に活きるかを言う", () => {
+  const g = new Game(9);
+  const center = g.idx(4, 4);
+  const right = g.idx(7, 4);
+  const ownBest = new Array(81).fill(0);
+  const ownPlayed = new Array(81).fill(0);
+  for (const p of [g.idx(4, 4), g.idx(5, 4), g.idx(4, 5)]) ownBest[p] = 1;
+  const text = explainMove({
+    size: 9,
+    grade: "bad",
+    played: g.idx(0, 8),
+    playedReasons: ["1線で境界を決める(ヨセ)"],
+    best: center,
+    bestReasons: ["辺や中央に地のもとを作る"],
+    reply: { point: center, reasons: ["辺や中央に地のもとを作る"] },
+    ownPlayed,
+    ownBest,
+  });
+  assert.equal(
+    text,
+    "この手は相手が中央に展開しやすくなり、中央でおよそ3目損をして、悪手です。最善手は中央で、相手が打ちたい所を先に打って防ぎ、辺や中央に地のもとを作る。地を広げつつ、あとの中盤の足場になります。",
+  );
+  // 自分の石がアタリになる手
+  const t2 = explainMove({ size: 9, grade: "dubious", played: right, playedReasons: ["ただし打った石がアタリになる"], best: center, bestReasons: ["相手の石を1子取る"], reply: null });
+  assert.match(t2, /^この手は打った石がアタリになり、相手に取られやすくなり、疑問手です。最善手は中央で、相手の石を1子取る。石を取って/);
+  assert.equal(ownershipLoss(9, ownBest, ownPlayed), null, "得をしているなら損は無い");
+});
+
+test("反省会: 総評は序盤・中盤・終盤の出来と、次に意識することを言う", () => {
+  const s = summarize(
+    [
+      { moveIndex: 0, grade: "good", loss: 0.01 },
+      { moveIndex: 6, grade: "best", loss: 0 },
+      { moveIndex: 24, grade: "bad", loss: 0.3, problem: "territory" },
+      { moveIndex: 30, grade: "dubious", loss: 0.15, problem: "territory" },
+      { moveIndex: 50, grade: "good", loss: 0.02 },
+    ],
+    60,
+  );
+  assert.equal(
+    s,
+    "あなたの5手のうち、最善・好手が3手、疑問手・悪手が2手でした。序盤は安定していましたが、中盤で形勢を落としやすかったようです。次は、相手が広げたい所はどこか、打つ前に考えてみましょう。",
+  );
+  assert.match(summarize([{ moveIndex: 0, grade: "best", loss: 0 }], 10), /大きなミスはありませんでした/);
 });

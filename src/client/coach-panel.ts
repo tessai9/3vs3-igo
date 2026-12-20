@@ -8,6 +8,8 @@ export interface CoachPanelProps {
   status: "waiting" | "playing" | "ended";
   messages: CoachMsg[];
   reviews: ReviewEntry[];
+  summary: string;
+  reviewing: boolean;
   autoHint: boolean;
   thinking: boolean;
   aiState: "loading" | "ready" | "none";
@@ -52,15 +54,17 @@ export class CoachPanel extends HTMLElement {
         })
         .join("");
       review = `<section class="review">
-        <h3>振り返り <small>手を選ぶと、その局面と先生ならどこに打ったか(◎)を盤に出します</small></h3>
+        <h3>反省会 <small>手を選ぶと、その局面と先生ならどこに打ったか(◎)を盤に出します</small></h3>
+        ${d.summary ? `<p class="summary"><b>総評</b>${esc(d.summary)}</p>` : d.reviewing ? `<p class="summary sub">先生たちが振り返りを書いています…</p>` : ""}
         ${graph(d.reviews)}
+        ${selDetail(d)}
         <div class="rows">${rows}</div>
         ${d.selected !== null ? `<button class="back" data-move="">最後の局面に戻る</button>` : ""}
       </section>`;
     }
 
     const state =
-      d.aiState === "loading" ? "先生のAIを読み込み中…" : d.thinking ? "先生が読んでいます…" : d.aiState === "none" ? "AIなし" : "";
+      d.aiState === "loading" ? "先生のAIを読み込み中…" : d.reviewing ? "反省会の準備中…" : d.thinking ? "先生が読んでいます…" : d.aiState === "none" ? "AIなし" : "";
 
     this.root.innerHTML = `
       <style>${CSS}</style>
@@ -89,6 +93,15 @@ export class CoachPanel extends HTMLElement {
   private fire(e: CoachEvent) {
     this.dispatchEvent(new CustomEvent("coach", { detail: e, bubbles: true, composed: true }));
   }
+}
+
+/** 選んだ手の解説 */
+function selDetail(d: CoachPanelProps): string {
+  const r = d.reviews.find((e) => e.moveIndex === d.selected);
+  if (!r) return "";
+  return `<div class="detail"><b>${r.moveIndex + 1}手目</b><span class="g ${r.grade}">${GRADE_LABEL[r.grade]}</span>
+    <p>${esc(r.detail ?? "解説を書いています…")}</p>
+    <p class="legend">盤の <span class="dot played"></span> があなたの手、<span class="dot best"></span>◎ が先生の最善手です</p></div>`;
 }
 
 /** あなたの手ごとの黒チームの勝率の推移(簡単な折れ線) */
@@ -137,6 +150,14 @@ button { font:inherit; font-size:12px; border:1px solid var(--line); background:
 .row .n { width:4em; } .row .loss { width:3.5em; color:var(--danger); } .row .wr { color:var(--sub); margin-right:auto; }
 .hinted { font-size:11px; color:var(--sub); }
 .back { margin-top:6px; }
+.summary { font-size:13px; margin:0 0 8px; background:var(--accent-bg); border-radius:8px; padding:8px 10px; }
+.summary b { margin-right:8px; }
+.detail { font-size:13px; border:2px solid var(--accent); border-radius:8px; padding:8px 10px; margin-bottom:8px; }
+.detail b { margin-right:6px; } .detail p { margin:4px 0 0; }
+.legend { font-size:11px; color:var(--sub); }
+.dot { display:inline-block; width:10px; height:10px; border-radius:50%; vertical-align:middle; }
+.dot.played { background:#2d6cdf; } .dot.best { background:#1f9d63; }
+.sub { color:var(--sub); }
 `;
 
 customElements.define("coach-panel", CoachPanel);
