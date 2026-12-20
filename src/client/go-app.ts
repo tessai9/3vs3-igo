@@ -68,7 +68,7 @@ export class GoApp extends HTMLElement {
     this.root.innerHTML = `
       <style>${CSS}</style>
       <header>
-        <h1>3vs3 囲碁 <small>プロトタイプ</small></h1>
+        <h1><a id="home" href="${location.pathname}" title="トップへ戻る">3vs3 囲碁 <small>プロトタイプ</small></a></h1>
         <span id="roominfo"></span>
         <label>名前 <input id="name" maxlength="16" value="${esc(this.name)}"></label>
         ${
@@ -109,6 +109,7 @@ export class GoApp extends HTMLElement {
     this.root.addEventListener("send", (e) => this.send((e as CustomEvent).detail));
     this.root.addEventListener("board-tap", (e) => this.onTap((e as CustomEvent).detail));
     this.root.addEventListener("coach", (e) => this.onCoach((e as CustomEvent<CoachEvent>).detail));
+    (this.$("#home") as HTMLAnchorElement).addEventListener("click", (e) => this.goHome(e));
     const lobby = this.$("#lobby") as GoLobby;
     lobby.getName = () => this.name;
     lobby.addEventListener("enter", (e) => this.enter((e as CustomEvent<OnlineConn>).detail));
@@ -156,6 +157,19 @@ export class GoApp extends HTMLElement {
     // アプリではサーバーに届かなくてもロビーを出す(CPU練習は通信なしで遊べる)
     else if (IS_NATIVE) this.showLobby("サーバーにつながりません。通信できる場所でもう一度開くか、CPUと練習してください");
     else this.enter({ kind: "legacy", room: "lobby" });
+  }
+
+  /** タイトルを押したらトップ(オンラインはロビー、それ以外はURLの引数なし)へ戻る */
+  private goHome(e: Event) {
+    const r = this.room;
+    if (r?.status === "playing" && r.you.seat !== null && !confirm("対局中です。抜けてトップへ戻りますか?")) {
+      return e.preventDefault();
+    }
+    // ロビーがある(オンライン版・アプリ)ときは再読み込みせずにロビーを出す
+    if (!LOCAL_MODE && this.conn?.kind !== "legacy" && (this.conn || !(this.$("#lobby") as HTMLElement).hidden)) {
+      e.preventDefault();
+      this.showLobby();
+    }
   }
 
   private showLobby(error = "") {
@@ -581,6 +595,8 @@ const CSS = `
 }
 header { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; margin-bottom:10px; }
 h1 { font-size:18px; margin:0; margin-right:auto; }
+h1 a { color:inherit; text-decoration:none; }
+h1 a:hover { opacity:.75; }
 h1 small { font-size:11px; color:var(--sub); font-weight:normal; }
 input, select { font:inherit; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--panel); color:var(--fg); width:9em; }
 select { width:auto; }
