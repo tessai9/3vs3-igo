@@ -11,6 +11,8 @@ export interface BoardProps {
   /** カーソル位置に出す石の色(打てないときは null) */
   hoverColor: Cell | null;
   pinHover: boolean;
+  /** 教育モードの印(先生のおすすめ ◎ や、振り返りで見ているあなたの手) */
+  marks?: { point: number; label: string; kind: "best" | "played" }[];
 }
 
 const STAR: Record<number, number[]> = { 9: [2, 4, 6], 13: [3, 6, 9], 19: [3, 9, 15] };
@@ -114,6 +116,16 @@ export class GoBoard extends HTMLElement {
       parts.push(`<g class="pin" transform="translate(${x} ${y})">
         <circle r=".36" fill="#e8463c" fill-opacity=".85" stroke="#fff" stroke-width=".05"/>
         <text y=".15" text-anchor="middle" fill="#fff">${escapeXml([...pin.by][0] ?? "?")}</text>
+      </g>`);
+    }
+
+    for (const m of p.marks ?? []) {
+      const [x, y] = xy(m.point);
+      const col = m.kind === "best" ? "#1f9d63" : "#2d6cdf";
+      const onStone = p.board[m.point];
+      parts.push(`<g class="pin" transform="translate(${x} ${y})">
+        <circle r=".4" fill="${onStone ? "none" : col}" fill-opacity=".85" stroke="${col}" stroke-width=".08"/>
+        ${onStone ? "" : `<text y=".15" text-anchor="middle" fill="#fff">${escapeXml(m.label)}</text>`}
       </g>`);
     }
 

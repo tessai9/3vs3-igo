@@ -1,0 +1,142 @@
+// 教育モードの先生の吹き出しと、終局後の振り返り一覧。
+// 操作は "coach" イベント(detail: { t: "hint" } など)で外に知らせる。
+import { esc } from "./team-panel.js";
+import { GRADE_LABEL } from "../shared/coach.js";
+import { TEACHER_NAMES, type CoachMsg, type ReviewEntry } from "./learn.js";
+
+export interface CoachPanelProps {
+  status: "waiting" | "playing" | "ended";
+  messages: CoachMsg[];
+  reviews: ReviewEntry[];
+  autoHint: boolean;
+  thinking: boolean;
+  aiState: "loading" | "ready" | "none";
+  /** 振り返りで選んでいる手(moveIndex)。null は今の局面 */
+  selected: number | null;
+}
+
+export type CoachEvent = { t: "auto-hint"; on: boolean } | { t: "select"; moveIndex: number | null };
+
+const AVATAR = ["森", "林"];
+
+export class CoachPanel extends HTMLElement {
+  private root = this.attachShadow({ mode: "open" });
+  private lastTop = -1;
+
+  set data(d: CoachPanelProps) {
+    const msgs = d.messages
+      .slice()
+      .reverse()
+      .map((m) => {
+        const who = m.teacher < 0 ? "" : `<span class="av t${m.teacher}">${AVATAR[m.teacher]}</span>`;
+        const name = m.teacher < 0 ? "" : `<b>${TEACHER_NAMES[m.teacher]}</b>`;
+        const grade = m.grade ? `<span class="g ${m.grade}">${GRADE_LABEL[m.grade]}</span>` : "";
+        const at = m.moveIndex !== undefined ? `<span class="at">${m.moveIndex + 1}手目</span>` : "";
+        return `<li class="${m.teacher < 0 ? "sys" : ""}">${who}<div class="bubble">${name}${grade}${at}<p>${esc(m.text)}</p></div></li>`;
+      })
+      .join("");
+
+    let review = "";
+    if (d.status === "ended" && d.reviews.length) {
+      const rows = d.reviews
+        .map((r) => {
+          const sel = d.selected === r.moveIndex ? "sel" : "";
+          const loss = r.grade === "best" ? "" : `-${Math.round(r.loss * 100)}%`;
+          return `<button class="row ${sel}" data-move="${r.moveIndex}">
+            <span class="n">${r.moveIndex + 1}手目</span>
+            <span class="g ${r.grade}">${GRADE_LABEL[r.grade]}</span>
+            <span class="loss">${loss}</span>
+            <span class="wr">黒の勝率 ${Math.round(r.winAfter * 100)}%</span>
+            ${r.hinted ? `<span class="hinted">助言あり</span>` : ""}
+          </button>`;
+        })
+        .join("");
+      review = `<section class="review">
+        <h3>振り返り <small>手を選ぶと、その局面と先生ならどこに打ったか(◎)を盤に出します</small></h3>
+        ${graph(d.reviews)}
+        <div class="rows">${rows}</div>
+        ${d.selected !== null ? `<button class="back" data-move="">最後の局面に戻る</button>` : ""}
+      </section>`;
+    }
+
+    const state =
+      d.aiState === "loading" ? "先生のAIを読み込み中…" : d.thinking ? "先生が読んでいます…" : d.aiState === "none" ? "AIなし" : "";
+
+    this.root.innerHTML = `
+      <style>${CSS}</style>
+      <div class="head">
+        <h2>先生</h2>
+        <span class="state">${state}</span>
+        <label><input type="checkbox" id="auto" ${d.autoHint ? "checked" : ""}> 毎手、先生が方針を話す</label>
+      </div>
+      ${review}
+      <ul class="msgs">${msgs}</ul>`;
+
+    (this.root.querySelector("#auto") as HTMLInputElement).addEventListener("change", (e) =>
+      this.fire({ t: "auto-hint", on: (e.target as HTMLInputElement).checked }),
+    );
+    this.root.querySelectorAll<HTMLButtonElement>("button[data-move]").forEach((b) =>
+      b.addEventListener("click", () => this.fire({ t: "select", moveIndex: b.dataset.move ? Number(b.dataset.move) : null })),
+    );
+    const top = d.messages.at(-1)?.id ?? -1;
+    if (top !== this.lastTop) {
+      this.lastTop = top;
+      const ul = this.root.querySelector(".msgs") as HTMLElement;
+      ul.scrollTop = 0;
+    }
+  }
+
+  private fire(e: CoachEvent) {
+    this.dispatchEvent(new CustomEvent("coach", { detail: e, bubbles: true, composed: true }));
+  }
+}
+
+/** あなたの手ごとの黒チームの勝率の推移(簡単な折れ線) */
+function graph(rs: ReviewEntry[]): string {
+  if (rs.length < 2) return "";
+  const w = 300;
+  const h = 60;
+  const pts = rs.map((r, i) => `${((i / (rs.length - 1)) * w).toFixed(1)},${((1 - r.winAfter) * h).toFixed(1)}`).join(" ");
+  const bad = rs
+    .map((r, i) =>
+      r.grade === "bad" || r.grade === "dubious"
+        ? `<circle cx="${((i / (rs.length - 1)) * w).toFixed(1)}" cy="${((1 - r.winAfter) * h).toFixed(1)}" r="3" fill="${r.grade === "bad" ? "#c0392b" : "#d68910"}"/>`
+        : "",
+    )
+    .join("");
+  return `<svg class="graph" viewBox="-4 -4 ${w + 8} ${h + 8}" preserveAspectRatio="none" aria-label="黒の勝率の推移">
+    <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="currentColor" stroke-opacity=".25" stroke-dasharray="4 4"/>
+    <polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2"/>${bad}</svg>`;
+}
+
+const CSS = `
+:host { display:block; width:100%; max-width:640px; background:var(--panel); border-radius:10px; padding:10px 12px; box-sizing:border-box; }
+.head { display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap; }
+h2 { font-size:15px; margin:0; }
+.state { font-size:12px; color:var(--sub); margin-right:auto; }
+label { font-size:12px; display:flex; align-items:center; gap:4px; }
+.msgs { list-style:none; margin:8px 0 0; padding:0; display:grid; gap:8px; max-height:260px; overflow:auto; }
+li { display:flex; gap:8px; align-items:flex-start; }
+li.sys .bubble { background:var(--chip); }
+.av { flex:none; width:28px; height:28px; border-radius:50%; display:grid; place-items:center; color:#fff; font-weight:bold; font-size:13px; }
+.av.t0 { background:#e8463c; } .av.t1 { background:#7a5af5; }
+.bubble { background:var(--accent-bg); border-radius:10px; padding:6px 10px; font-size:13px; flex:1; }
+.bubble b { font-size:12px; margin-right:6px; }
+.bubble p { margin:2px 0 0; }
+.at { font-size:11px; color:var(--sub); margin-left:6px; }
+.g { font-size:11px; padding:1px 6px; border-radius:4px; color:#fff; background:#888; }
+.g.best { background:#1f9d63; } .g.good { background:#3a8fd6; } .g.ok { background:#8a8a8a; }
+.g.dubious { background:#d68910; } .g.bad { background:#c0392b; }
+.review { margin-top:8px; border-top:1px solid var(--line); padding-top:8px; }
+h3 { font-size:14px; margin:0 0 6px; } h3 small { font-weight:normal; font-size:11px; color:var(--sub); }
+.graph { width:100%; height:70px; display:block; color:var(--fg); margin-bottom:6px; }
+.rows { display:grid; gap:4px; max-height:220px; overflow:auto; }
+button { font:inherit; font-size:12px; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:6px; padding:4px 8px; cursor:pointer; }
+.row { display:flex; gap:8px; align-items:center; text-align:left; }
+.row.sel { outline:2px solid var(--accent); }
+.row .n { width:4em; } .row .loss { width:3.5em; color:var(--danger); } .row .wr { color:var(--sub); margin-right:auto; }
+.hinted { font-size:11px; color:var(--sub); }
+.back { margin-top:6px; }
+`;
+
+customElements.define("coach-panel", CoachPanel);

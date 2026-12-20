@@ -9,14 +9,19 @@ import type { ClientMsg, RoomView, ServerMsg } from "../shared/protocol.js";
 import { Room } from "../shared/room.js";
 import { IS_NATIVE, WS_ORIGIN, inviteUrl } from "./config.js";
 import { AI_LEVELS, NnCpu, type AiLevel, type AiStatus } from "./nn-cpu.js";
+import "./coach-panel.js";
+import type { CoachEvent, CoachPanel } from "./coach-panel.js";
+import { LearnSession, OPP_LEVELS, type OppLevel } from "./learn.js";
 
 /** サーバーなし(GitHub Pages など)ではブラウザ内で部屋を動かし、CPUと対局する */
 const params = new URLSearchParams(location.search);
-const LOCAL_MODE = params.has("local") || location.protocol === "file:" || location.hostname.endsWith("github.io");
+/** 教育モード: あなた + 先生2人 対 CPU3人(オフライン) */
+const LEARN_MODE = params.has("learn");
+const LOCAL_MODE = LEARN_MODE || params.has("local") || location.protocol === "file:" || location.hostname.endsWith("github.io");
 
 const seatLabel = (room: RoomView, seat: number) => {
   const s = room.seats[seat];
-  return `${s.color === 1 ? "黒" : "白"}${s.index + 1} ${s.kind === "cpu" ? "CPU" : esc(s.name)}`;
+  return `${s.color === 1 ? "黒" : "白"}${s.index + 1} ${esc(s.name)}`;
 };
 
 function loadName(): string {
@@ -55,6 +60,9 @@ export class GoApp extends HTMLElement {
   private size = 9;
   private lastTurnSeat = -1;
   private ai: NnCpu | null = null;
+  private learn: LearnSession | null = null;
+  /** 教育モードの振り返りで盤に出している手(何手目)。null は今の局面 */
+  private reviewSel: number | null = null;
 
   connectedCallback() {
     this.root.innerHTML = `
@@ -64,8 +72,10 @@ export class GoApp extends HTMLElement {
         <span id="roominfo"></span>
         <label>名前 <input id="name" maxlength="16" value="${esc(this.name)}"></label>
         ${
-          LOCAL_MODE
-            ? `<label>CPU <select id="ai">${Object.entries(AI_LEVELS)
+          LEARN_MODE
+            ? `<span class="tag">教育モード</span><a href="?local">通常のCPU対戦へ</a>`
+            : LOCAL_MODE
+            ? `<a href="?learn">先生と学ぶ</a><label>CPU <select id="ai">${Object.entries(AI_LEVELS)
                 .map(([k, v]) => `<option value="${k}">${v.label}</option>`)
                 .join("")}</select></label><span id="aistat" class="conn ok"></span>`
             : ""
@@ -80,6 +90,7 @@ export class GoApp extends HTMLElement {
         <div class="center">
           <go-board id="board"></go-board>
           <div id="controls"></div>
+          <coach-panel id="coach" hidden></coach-panel>
         </div>
         <team-panel id="white"></team-panel>
       </main>
@@ -97,6 +108,7 @@ export class GoApp extends HTMLElement {
     });
     this.root.addEventListener("send", (e) => this.send((e as CustomEvent).detail));
     this.root.addEventListener("board-tap", (e) => this.onTap((e as CustomEvent).detail));
+    this.root.addEventListener("coach", (e) => this.onCoach((e as CustomEvent<CoachEvent>).detail));
     const lobby = this.$("#lobby") as GoLobby;
     lobby.getName = () => this.name;
     lobby.addEventListener("enter", (e) => this.enter((e as CustomEvent<OnlineConn>).detail));
@@ -120,7 +132,7 @@ export class GoApp extends HTMLElement {
   private async boot() {
     if (LOCAL_MODE) {
       (this.$("#game") as HTMLElement).hidden = false;
-      return this.startLocal();
+      return LEARN_MODE ? this.startLearn() : this.startLocal();
     }
     const room = params.get("room");
     const match = params.get("match");
@@ -289,6 +301,39 @@ export class GoApp extends HTMLElement {
     room.handle("me", { t: "sit", seat: 0 });
   }
 
+  /** 教育モード: あなた(黒1) + 先生2人 対 CPU3人 */
+  private startLearn() {
+    const learn = new LearnSession((m) => this.receive(m));
+    this.learn = learn;
+    this.localRoom = learn.room;
+    try {
+      const v = localStorage.getItem("go3v3.learn.opp");
+      if (v && v in OPP_LEVELS) learn.oppLevel = v as OppLevel;
+      learn.autoHint = localStorage.getItem("go3v3.learn.autohint") === "1";
+    } catch {}
+    learn.onUpdate = () => this.room && this.render();
+    (this.$("#coach") as HTMLElement).hidden = false;
+    this.$("#conn").textContent = "オフライン(教育モード)";
+    this.$("#conn").className = "conn ok";
+    learn.sitDown(this.name);
+    void learn.preload();
+  }
+
+  private onCoach(e: CoachEvent) {
+    const learn = this.learn;
+    if (!learn) return;
+    if (e.t === "auto-hint") {
+      learn.autoHint = e.on;
+      try {
+        localStorage.setItem("go3v3.learn.autohint", e.on ? "1" : "0");
+      } catch {}
+      if (e.on && this.myTurn()) void learn.hint();
+    } else {
+      this.reviewSel = e.moveIndex;
+    }
+    this.render();
+  }
+
   private showAiStatus(st: AiStatus) {
     const el = this.$("#aistat") as HTMLElement;
     const last = this.ai?.last;
@@ -367,9 +412,16 @@ export class GoApp extends HTMLElement {
     this.lastTurnSeat = r.moveCount;
     if (!mine) this.pinMode = false;
 
+    const learn = this.learn;
+    if (r.status !== "ended") this.reviewSel = null;
+
     // 状況メッセージ
     let msg = "";
-    if (r.status === "waiting") {
+    if (learn && r.status === "waiting") {
+      msg = "あなたは黒1、黒2・黒3は先生(森先生・林先生)です。相手の強さと碁盤を選んで始めましょう。時間制限はありません。";
+    } else if (learn && r.status === "playing" && !mine) {
+      msg = `${seatLabel(r, r.turnSeat)} の番<span class="hint">盤をタップすると先生にピンで提案できます</span>`;
+    } else if (r.status === "waiting") {
       msg =
         this.conn?.kind === "match"
           ? "みんなの接続を待っています。15秒たつと、そろっていなくても始まります。"
@@ -401,10 +453,28 @@ export class GoApp extends HTMLElement {
     }
     this.$("#order").innerHTML = order.join("");
 
-    const locked = this.conn?.kind === "match";
+    const locked = this.conn?.kind === "match" || !!learn;
     (this.$("#black") as TeamPanel).data = { room: r, color: 1, locked };
     (this.$("#white") as TeamPanel).data = { room: r, color: 2, locked };
     const myColor = r.you.seat === null ? null : r.seats[r.you.seat].color;
+    const review = learn && this.reviewSel !== null ? learn.reviews.find((e) => e.moveIndex === this.reviewSel) : undefined;
+    if (learn && review) {
+      // 振り返り: その手を打つ前の局面に、あなたの手(青)と先生のおすすめ(◎)を出す
+      const g = learn.positionAt(review.moveIndex);
+      const marks: { point: number; label: string; kind: "best" | "played" }[] = [];
+      if (review.point !== null) marks.push({ point: review.point, label: "あ", kind: "played" });
+      if (review.best !== null && review.best !== review.point) marks.push({ point: review.best, label: "◎", kind: "best" });
+      (this.$("#board") as GoBoard).data = {
+        size: g.size,
+        board: g.board.slice(),
+        lastPoint: g.moves.at(-1)?.point ?? null,
+        pins: [],
+        ownership: null,
+        hoverColor: null,
+        pinHover: false,
+        marks,
+      };
+    } else
     (this.$("#board") as GoBoard).data = {
       size: r.size,
       board: r.board,
@@ -414,6 +484,16 @@ export class GoApp extends HTMLElement {
       hoverColor: mine && !this.pinMode ? myColor : null,
       pinHover: r.status === "playing" && r.you.seat !== null && (!mine || this.pinMode),
     };
+    if (learn)
+      (this.$("#coach") as CoachPanel).data = {
+        status: r.status,
+        messages: learn.messages,
+        reviews: learn.reviews,
+        autoHint: learn.autoHint,
+        thinking: learn.thinking,
+        aiState: learn.aiState,
+        selected: this.reviewSel,
+      };
 
     // 操作ボタン
     const c = this.$("#controls");
@@ -421,6 +501,25 @@ export class GoApp extends HTMLElement {
     const leave = online ? `<button id="leave">ロビーへ</button>` : "";
     if (r.status === "waiting" && this.conn?.kind === "match") {
       c.innerHTML = leave;
+    } else if (r.status === "waiting" && learn) {
+      c.innerHTML = `
+        <select id="size"><option value="9">9路</option><option value="13">13路</option></select>
+        <label class="sub">相手 <select id="opp">${Object.entries(OPP_LEVELS)
+          .map(([k, v]) => `<option value="${k}">${v}</option>`)
+          .join("")}</select></label>
+        <button id="start" class="primary">対局開始</button>`;
+      const sel = c.querySelector("#size") as HTMLSelectElement;
+      sel.value = String(this.size);
+      sel.onchange = () => (this.size = Number(sel.value));
+      const opp = c.querySelector("#opp") as HTMLSelectElement;
+      opp.value = learn.oppLevel;
+      opp.onchange = () => {
+        learn.oppLevel = opp.value as OppLevel;
+        try {
+          localStorage.setItem("go3v3.learn.opp", learn.oppLevel);
+        } catch {}
+      };
+      (c.querySelector("#start") as HTMLElement).onclick = () => this.send({ t: "start", size: this.size });
     } else if (r.status === "waiting") {
       c.innerHTML = `${leave}
         <select id="size"><option value="9">9路</option><option value="13">13路</option></select>
@@ -433,7 +532,10 @@ export class GoApp extends HTMLElement {
       c.innerHTML = `
         <button id="pass" ${mine ? "" : "disabled"}>パス</button>
         <button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>
+        ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💬 先生に聞く</button>` : ""}
         <button id="resign" class="danger">投了</button>`;
+      const ask = c.querySelector("#ask") as HTMLElement | null;
+      if (ask && learn) ask.onclick = () => void learn.hint();
       (c.querySelector("#pass") as HTMLElement).onclick = () => this.send({ t: "pass" });
       (c.querySelector("#pin") as HTMLElement).onclick = () => {
         this.pinMode = !this.pinMode;
@@ -456,7 +558,7 @@ export class GoApp extends HTMLElement {
         (this.$("#lobby") as GoLobby).quickMatch();
       };
     } else {
-      c.innerHTML = `${leave}<button id="again" class="primary">もう一局(席を選び直す)</button>`;
+      c.innerHTML = `${leave}<button id="again" class="primary">${learn ? "もう一局" : "もう一局(席を選び直す)"}</button>`;
       (c.querySelector("#again") as HTMLElement).onclick = () => this.send({ t: "reset" });
     }
     const lb = c.querySelector("#leave") as HTMLElement | null;
@@ -506,6 +608,8 @@ button.danger { color:var(--danger); }
 .sub { color:var(--sub); }
 button.small { padding:4px 10px; font-size:12px; }
 .code { letter-spacing:.12em; font-family:ui-monospace, monospace; }
+.tag { font-size:12px; background:var(--accent); color:#fff; border-radius:4px; padding:2px 8px; }
+header a { color:var(--accent); font-size:13px; }
 #roominfo { display:flex; align-items:center; gap:8px; }
 [hidden] { display:none !important; }
 #log { margin-top:14px; font-size:12px; color:var(--sub); max-height:160px; overflow:auto; }

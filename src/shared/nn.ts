@@ -177,6 +177,8 @@ export interface SearchResult {
   visits: number;
   /** 手番側の勝率の見込み */
   winrate: number;
+  /** ルートの候補手(訪問数の多い順)。-1 ではなく null がパス。winrate は手番側から見た値(未訪問なら null) */
+  candidates: { move: number | null; visits: number; prior: number; winrate: number | null }[];
 }
 
 const CPUCT = 1.1;
@@ -307,7 +309,13 @@ export async function search(game: Game, evaluate: Evaluator, opts: SearchOption
     }
   }
   const m = root.moves[bestI];
-  return { move: m < 0 ? null : m, visits, winrate: root.w / root.n };
+  const candidates = root.moves
+    .map((mv, i) => {
+      const c = root.children[i];
+      return { move: mv < 0 ? null : mv, visits: c?.n ?? 0, prior: root.priors[i], winrate: c ? 1 - c.w / c.n : null };
+    })
+    .sort((a, b) => b.visits - a.visits || b.prior - a.prior);
+  return { move: m < 0 ? null : m, visits, winrate: root.w / root.n, candidates };
 }
 
 /** 事前確率から温度つきで選ぶ(確率の小さい手は除外) */

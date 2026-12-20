@@ -15,7 +15,7 @@ export class TeamPanel extends HTMLElement {
       const seat = base + i;
       const isTurn = playing && room.turnSeat === seat;
       const isYou = room.you.seat === seat;
-      const label = s.kind === "cpu" ? "CPU" : esc(s.name) + (s.online ? "" : " (切断中)");
+      const label = s.kind === "cpu" ? esc(s.name) : esc(s.name) + (s.online ? "" : " (切断中)");
       const sit = waiting && !isYou && s.kind === "cpu" ? `<button data-seat="${seat}">ここに座る</button>` : "";
       const stand = waiting && isYou ? `<button data-stand>立つ</button>` : "";
       return `<li class="${isTurn ? "turn" : ""} ${isYou ? "you" : ""} ${s.kind}">
