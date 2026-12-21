@@ -1,4 +1,5 @@
 // アプリ全体。WebSocketでサーバーとつなぎ、受け取った状態を子コンポーネントに配る。
+import { sgfFileName, toSgf } from "../shared/sgf.js";
 import "./go-board.js";
 import "./team-panel.js";
 import "./go-lobby.js";
@@ -399,6 +400,34 @@ export class GoApp extends HTMLElement {
     else this.send({ t: "move", point });
   }
 
+  /** 終局後の棋譜を SGF ファイルにして保存する(端末内で作るだけで、サーバーには送らない) */
+  private async saveSgf() {
+    const r = this.room;
+    if (!r?.moves?.length) return;
+    const now = new Date();
+    const text = toSgf({ size: r.size, komi: r.result?.komi ?? 7, moves: r.moves, seats: r.seats, result: r.result, date: now });
+    const name = sgfFileName(now);
+    const file = new File([text], name, { type: "application/x-go-sgf" });
+    // スマホ(共有シートが使える環境)は共有、それ以外はダウンロード
+    if (matchMedia("(pointer: coarse)").matches && navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: name });
+        return;
+      } catch (e) {
+        if ((e as DOMException)?.name === "AbortError") return;
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    this.toast(`${name} を保存しました`);
+  }
+
   private toast(text: string) {
     const t = this.$("#toast") as HTMLElement;
     t.textContent = text;
@@ -515,6 +544,7 @@ export class GoApp extends HTMLElement {
     const c = this.$("#controls");
     const online = !!this.conn && this.conn.kind !== "legacy";
     const leave = online ? `<button id="leave">ロビーへ</button>` : "";
+    const sgfBtn = r.status === "ended" && r.moves?.length ? `<button id="sgf">📄 棋譜を保存</button>` : "";
     if (r.status === "waiting" && this.conn?.kind === "match") {
       c.innerHTML = leave;
     } else if (r.status === "waiting" && learn) {
@@ -568,15 +598,17 @@ export class GoApp extends HTMLElement {
     } else if (r.status === "playing") {
       c.innerHTML = `<span class="sub">観戦中です。対局が終わると席に座れます。</span>${leave}`;
     } else if (this.conn?.kind === "match") {
-      c.innerHTML = `${leave}<button id="again" class="primary">もう一度クイックマッチ</button>`;
+      c.innerHTML = `${leave}${sgfBtn}<button id="again" class="primary">もう一度クイックマッチ</button>`;
       (c.querySelector("#again") as HTMLElement).onclick = () => {
         this.showLobby();
         (this.$("#lobby") as GoLobby).quickMatch();
       };
     } else {
-      c.innerHTML = `${leave}<button id="again" class="primary">${learn ? "もう一局" : "もう一局(席を選び直す)"}</button>`;
+      c.innerHTML = `${leave}${sgfBtn}<button id="again" class="primary">${learn ? "もう一局" : "もう一局(席を選び直す)"}</button>`;
       (c.querySelector("#again") as HTMLElement).onclick = () => this.send({ t: "reset" });
     }
+    const sb = c.querySelector("#sgf") as HTMLElement | null;
+    if (sb) sb.onclick = () => void this.saveSgf();
     const lb = c.querySelector("#leave") as HTMLElement | null;
     if (lb) lb.onclick = () => this.showLobby();
 
