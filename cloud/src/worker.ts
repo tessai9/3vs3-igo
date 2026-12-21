@@ -2,16 +2,21 @@
 //   GET  /api/queue?name=..        (WebSocket) クイックマッチの待ち行列に並ぶ
 //   POST /api/rooms                フレンド部屋を作り、招待コードを返す
 //   GET  /api/rooms/:id/ws?name=&token=   (WebSocket) 対局部屋に入る
+//   POST /api/teacher              教育モードに外部AIエージェントを先生として招くリンクを作る
+//   GET  /api/teacher/:id/ws       (WebSocket) 教育モードのブラウザがリンクにつなぐ
+//   POST /api/teacher/:id/mcp      エージェントの MCP(Streamable HTTP)
 // どの入口も、IPごとのレート制限(Workers Rate Limiting、無料プランで使える)をかける。
 // 旧UI向けの自由部屋ルート /ws?room= は、誰でも部屋をいくらでも作れてしまうので廃止した。
 // 対局の中身は既存の src/server/room.ts をそのまま Durable Object の中で動かす。
 import { inviteCode, isInviteCode } from "./queue.js";
 export { MatchmakerDO } from "./matchmaker-do.js";
 export { GameRoomDO } from "./room-do.js";
+export { TeacherLinkDO } from "./teacher-do.js";
 
 export interface Env {
   MATCHMAKER: DurableObjectNamespace;
   ROOM: DurableObjectNamespace;
+  TEACHER: DurableObjectNamespace;
   /** 待ち時間(ms)。テストでは短くする */
   QUEUE_WAIT_MS?: string;
   CPU_DELAY_MS?: string;
@@ -35,6 +40,13 @@ async function limited(limiter: RateLimit | undefined, req: Request): Promise<bo
   return !success;
 }
 
+/** 先生リンクの id。知っている人だけがエージェントとしてつなげるので、推測できない長さにする(約103ビット) */
+function linkId(): string {
+  const abc = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(20));
+  return Array.from(bytes, (b) => abc[b % 36]).join("");
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -53,6 +65,21 @@ export default {
         if (r.ok) return json({ code });
       }
       return json({ error: "could not create a room" }, 503);
+    }
+    if (url.pathname === "/api/teacher" && req.method === "POST") {
+      if (await limited(env.CREATE_LIMITER, req)) return tooMany();
+      for (let i = 0; i < 3; i++) {
+        const id = linkId();
+        const r = await env.TEACHER.get(env.TEACHER.idFromName(id)).fetch("https://link/init", { method: "POST" });
+        if (r.ok) return json({ id });
+      }
+      return json({ error: "could not create a link" }, 503);
+    }
+    const t = url.pathname.match(/^\/api\/teacher\/([a-z0-9]{20})\/(ws|mcp)$/);
+    if (t) {
+      // MCP の長い待ち(wait_for_event)も1回と数える。CONNECT_LIMITER は1分120回なので足りる
+      if (!isWs && (await limited(env.CONNECT_LIMITER, req))) return tooMany();
+      return env.TEACHER.get(env.TEACHER.idFromName(t[1])).fetch(req);
     }
     const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9-]{6,64})\/ws$/);
     if (m) {

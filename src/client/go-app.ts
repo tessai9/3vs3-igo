@@ -13,6 +13,7 @@ import { AI_LEVELS, NnCpu, type AiLevel, type AiStatus } from "./nn-cpu.js";
 import "./coach-panel.js";
 import type { CoachEvent, CoachPanel } from "./coach-panel.js";
 import { LearnSession, OPP_LEVELS, type OppLevel } from "./learn.js";
+import { AgentLink } from "./agent-link.js";
 
 /** サーバーなし(GitHub Pages など)ではブラウザ内で部屋を動かし、CPUと対局する */
 const params = new URLSearchParams(location.search);
@@ -332,6 +333,8 @@ export class GoApp extends HTMLElement {
     this.$("#conn").className = "conn ok";
     learn.sitDown(this.name);
     void learn.preload();
+    // 前に先生リンクを作っていれば、つなぎ直しておく(エージェントの登録は1回でよいように)
+    if (AgentLink.saved()) void learn.linkAgent().catch(() => {});
   }
 
   private onCoach(e: CoachEvent) {
@@ -343,8 +346,14 @@ export class GoApp extends HTMLElement {
         localStorage.setItem("go3v3.learn.autohint", e.on ? "1" : "0");
       } catch {}
       if (e.on && this.myTurn()) void learn.hint();
-    } else {
+    } else if (e.t === "select") {
       this.reviewSel = e.moveIndex;
+    } else if (e.t === "agent-link") {
+      learn.linkAgent(e.renew).catch((err) => alert(err instanceof Error ? err.message : String(err)));
+    } else if (e.t === "agent-unlink") {
+      learn.unlinkAgent();
+    } else if (e.t === "ask") {
+      learn.ask(e.text);
     }
     this.render();
   }
@@ -538,6 +547,9 @@ export class GoApp extends HTMLElement {
         thinking: learn.thinking,
         aiState: learn.aiState,
         selected: this.reviewSel,
+        agent: learn.agent
+          ? { state: learn.agent.state, active: learn.agent.agentActive, name: learn.agent.agentName, command: learn.agent.command, error: learn.agent.error }
+          : null,
       };
 
     // 操作ボタン
