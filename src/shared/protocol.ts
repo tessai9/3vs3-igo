@@ -43,6 +43,8 @@ export interface RoomView {
     reason: "pass" | "resign";
   };
   log: string[];
+  /** 終局後だけ全手順が入る(棋譜の保存用、パスは null)。対局中は空 */
+  moves?: (number | null)[];
 }
 
 export type ClientMsg =

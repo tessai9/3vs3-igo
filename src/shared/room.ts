@@ -412,6 +412,7 @@ export class Room {
       you: { name: p?.name ?? "", seat },
       result: this.result,
       log: this.log.slice(-12),
+      moves: this.status === "ended" ? this.game.moves.map((m) => m.point) : [],
     };
   }
 
