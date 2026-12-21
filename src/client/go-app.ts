@@ -14,6 +14,12 @@ import "./coach-panel.js";
 import type { CoachEvent, CoachPanel } from "./coach-panel.js";
 import { LearnSession, OPP_LEVELS, type OppLevel } from "./learn.js";
 import { AgentLink } from "./agent-link.js";
+import { AgentSeats } from "./agent-seats.js";
+import { AgentProxy, gameFromView, seatTag } from "./agent-proxy.js";
+import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentBoxEvent, type AgentInfo } from "./agent-box.js";
+import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
+import { loadEvaluator } from "./nn-cpu.js";
+import type { Game } from "../shared/game.js";
 
 /** サーバーなし(GitHub Pages など)ではブラウザ内で部屋を動かし、CPUと対局する */
 const params = new URLSearchParams(location.search);
@@ -21,9 +27,9 @@ const params = new URLSearchParams(location.search);
 const LEARN_MODE = params.has("learn");
 const LOCAL_MODE = LEARN_MODE || params.has("local") || location.protocol === "file:" || location.hostname.endsWith("github.io");
 
-const seatLabel = (room: RoomView, seat: number) => {
+const seatLabel = (room: RoomView, seat: number, agentSeats?: Set<number>) => {
   const s = room.seats[seat];
-  return `${s.color === 1 ? "黒" : "白"}${s.index + 1} ${esc(s.name)}`;
+  return `${s.color === 1 ? "黒" : "白"}${s.index + 1} ${agentSeats?.has(seat) ? "🤖 AIエージェント" : esc(s.name)}`;
 };
 
 function loadName(): string {
@@ -65,6 +71,13 @@ export class GoApp extends HTMLElement {
   private learn: LearnSession | null = null;
   /** 教育モードの振り返りで盤に出している手(何手目)。null は今の局面 */
   private reviewSel: number | null = null;
+  /** 外部AIエージェント(MCP)。教育モードの先生、CPU対戦・友達部屋の空席に座らせられる */
+  private agent = new AgentSeats();
+  /** 友達部屋で、エージェントの代わりにつないでいる席 */
+  private proxies = new Map<number, AgentProxy>();
+  private showAgentBox = false;
+  private agentWasActive = false;
+  private narrated = { status: "", moveCount: 0 };
 
   connectedCallback() {
     this.root.innerHTML = `
@@ -82,6 +95,7 @@ export class GoApp extends HTMLElement {
                 .join("")}</select></label><span id="aistat" class="conn ok"></span>`
             : ""
         }
+        <button id="agent-btn" class="small" hidden>🤖 エージェント</button>
         <span id="conn" class="conn">接続中…</span>
       </header>
       <go-lobby id="lobby" hidden></go-lobby>
@@ -92,6 +106,7 @@ export class GoApp extends HTMLElement {
         <div class="center">
           <go-board id="board"></go-board>
           <div id="controls"></div>
+          <div id="agentbox" hidden></div>
           <coach-panel id="coach" hidden></coach-panel>
         </div>
         <team-panel id="white"></team-panel>
@@ -112,6 +127,11 @@ export class GoApp extends HTMLElement {
     this.root.addEventListener("board-tap", (e) => this.onTap((e as CustomEvent).detail));
     this.root.addEventListener("coach", (e) => this.onCoach((e as CustomEvent<CoachEvent>).detail));
     (this.$("#home") as HTMLAnchorElement).addEventListener("click", (e) => this.goHome(e));
+    this.root.addEventListener("agent-seat", (e) => this.onAgentSeat((e as CustomEvent<{ seat: number; on: boolean }>).detail));
+    (this.$("#agent-btn") as HTMLElement).addEventListener("click", () => {
+      this.showAgentBox = !this.showAgentBox;
+      this.renderAgentBox();
+    });
     const lobby = this.$("#lobby") as GoLobby;
     lobby.getName = () => this.name;
     lobby.addEventListener("enter", (e) => this.enter((e as CustomEvent<OnlineConn>).detail));
@@ -308,18 +328,178 @@ export class GoApp extends HTMLElement {
     });
     ai.onStatus = (st) => this.showAiStatus(st);
     ai.preload();
-    const room = new Room("local", { cpu: ai.move, cpuDelayMs: 500 });
+    const room = new Room("local", { cpu: (g, seat) => this.localCpu(g, seat), cpuDelayMs: 500 });
     this.localRoom = room;
     room.join("me", (m) => this.receive(m));
     this.$("#conn").textContent = "オフライン(CPU対戦)";
     this.$("#conn").className = "conn ok";
     room.handle("me", { t: "hello", name: this.name });
     room.handle("me", { t: "sit", seat: 0 });
+    if (AgentLink.saved()) void this.linkAgent(false).catch(() => {});
+  }
+
+  /** CPU対戦の CPU 席。エージェントに任せた席は、選んだ強さのネットの候補からエージェントが選ぶ */
+  private async localCpu(g: Game, seat: number): Promise<number | null> {
+    const ai = this.ai!;
+    if (this.agent.plays(seat)) {
+      try {
+        const model = AI_LEVELS[ai.level].model ?? AI_LEVELS.b6.model!;
+        const r = await this.agent.pick(g, await loadEvaluator(model), this.roleText(seat));
+        if (r) return r.move;
+      } catch {}
+    }
+    return ai.move(g);
+  }
+
+  /** エージェントに伝える「どの席を打つか」 */
+  private roleText(seat: number): string {
+    const r = this.room;
+    if (!r) return `席${seat + 1}`;
+    const mine = r.seats[seat].color;
+    const names = (c: number) => r.seats.map((s, i) => ({ s, i })).filter(({ s }) => s.color === c).map(({ s, i }) => `${seatTag(r, i)} ${this.agent.seats.has(i) ? "あなた(エージェント)" : s.name}`).join("・");
+    return `${seatTag(r, seat)}(あなたの席。味方: ${names(mine)} / 相手: ${names(mine === 1 ? 2 : 1)})`;
+  }
+
+  // ---- 外部AIエージェント ----
+
+  private agentInfo(): AgentInfo | null {
+    const l = this.agent.link;
+    return l ? { state: l.state, active: l.agentActive, name: l.agentName, command: l.command, error: l.error } : null;
+  }
+
+  /** エージェントのリンクにつなぐ(前に作ったものがあれば使う。renew なら作り直す) */
+  private async linkAgent(renew: boolean) {
+    let id = AgentLink.saved();
+    if (!id || renew) id = await AgentLink.create();
+    this.agent.link?.close();
+    const link = new AgentLink(id);
+    this.agent.link = link;
+    let wasOpen = false;
+    link.onChange = () => {
+      if (link.state === "open" && !wasOpen) {
+        this.learn?.sendSituation();
+        this.narrated = { status: "", moveCount: 0 };
+        if (this.room) this.narrate(this.room);
+      }
+      wasOpen = link.state === "open";
+      if (this.room) this.render();
+    };
+    link.onMessage = (m) => this.onAgentMsg(m);
+    link.connect();
+  }
+
+  private unlinkAgent() {
+    this.agent.link?.close();
+    this.agent.link = null;
+    this.agent.cancelAll();
+    for (const p of this.proxies.values()) p.close();
+    this.proxies.clear();
+    if (!this.learn) this.agent.seats.clear();
+    if (this.room) this.render();
+  }
+
+  private onAgentBox(e: AgentBoxEvent) {
+    if (e.t === "agent-link") this.linkAgent(e.renew).catch((err) => this.toast(err instanceof Error ? err.message : String(err)));
+    else this.unlinkAgent();
+  }
+
+  private onAgentMsg(m: LinkMsg) {
+    if (this.agent.onLinkMsg(m)) return;
+    if (this.learn) return this.learn.onAgent(m);
+    if (m.t === "say") {
+      const playing = this.room?.status === "playing";
+      this.toast(`🤖 ${playing ? stripCoords(m.text) : m.text}`);
+    } else if (m.t === "agent" && m.active !== this.agentWasActive) {
+      this.agentWasActive = m.active;
+      this.toast(m.active ? "AIエージェントがつながりました。待機中に席の🤖で座らせられます" : "AIエージェントが離れました(その席はCPUが打ちます)");
+    }
+  }
+
+  /** 席にエージェントを座らせる / 外す */
+  private onAgentSeat({ seat, on }: { seat: number; on: boolean }) {
+    const c = this.conn;
+    if (this.localRoom) {
+      if (on) this.agent.seats.add(seat);
+      else this.agent.seats.delete(seat);
+    } else if (c?.kind === "friend") {
+      if (on) {
+        if (this.proxies.size >= 1) return this.toast("友達部屋では、エージェントは1席まで座れます");
+        const p = new AgentProxy(c.code, seat, this.agent);
+        p.onGone = () => {
+          this.proxies.delete(seat);
+          this.agent.seats.delete(seat);
+          if (this.room) this.render();
+        };
+        this.proxies.set(seat, p);
+        this.agent.seats.add(seat);
+      } else {
+        this.proxies.get(seat)?.close();
+        this.proxies.delete(seat);
+        this.agent.seats.delete(seat);
+      }
+    }
+    if (this.room) this.render();
+  }
+
+  /** どの席にエージェントを座らせられるか */
+  private agentCanSeat(r: RoomView): number[] {
+    if (!this.agent.active) return [];
+    if (this.learn) return [3, 4, 5];
+    if (this.localRoom) return [0, 1, 2, 3, 4, 5].filter((i) => i !== r.you.seat);
+    if (this.conn?.kind === "friend") return [0, 1, 2, 3, 4, 5].filter((i) => this.proxies.has(i) || r.seats[i].kind === "cpu");
+    return [];
+  }
+
+  private renderAgentBox() {
+    const box = this.$("#agentbox") as HTMLElement;
+    const usable = !this.learn && (!!this.localRoom || this.conn?.kind === "friend");
+    (this.$("#agent-btn") as HTMLElement).hidden = !usable;
+    (this.$("#agent-btn") as HTMLElement).classList.toggle("live", this.agent.active);
+    box.hidden = !usable || !this.showAgentBox;
+    if (box.hidden) return;
+    const info = this.agentInfo();
+    box.innerHTML = `<style>${AGENT_BOX_CSS}</style>${agentBoxHtml(
+      info,
+      "Claude Code など、MCP を使えるAIエージェントを、相手や味方の席に座らせられます。手は KataGo の候補からエージェントが選びます(時間内に選ばなければ KataGo の最善手)。友達部屋では、あなたのブラウザがエージェントの代わりにつなぎます(1席まで)。",
+      "play",
+    )}`;
+    wireAgentBox(box, info, (e) => this.onAgentBox(e));
+  }
+
+  /** エージェントが席に座っているとき、対局の流れを知らせる(教育モードは LearnSession が知らせる) */
+  private narrate(r: RoomView) {
+    if (this.learn || !this.agent.active || this.agent.seats.size === 0) {
+      this.narrated = { status: r.status, moveCount: r.moveCount };
+      return;
+    }
+    const prev = this.narrated;
+    const seatsText = r.seats.map((s, i) => `${seatTag(r, i)} ${this.agent.seats.has(i) ? "あなた(エージェント)" : s.name}${s.kind === "cpu" ? "(CPU)" : ""}`).join("、");
+    if (r.status === "playing" && prev.status !== "playing") {
+      this.agent.event(
+        "game_start",
+        `${r.size}路・コミ7目で対局が始まりました。黒1→白1→黒2→白2→黒3→白3 の順に交代で打ちます(一手${this.localRoom ? "の持ち時間なし" : "30秒"})。席: ${seatsText}。` +
+          `あなたが打つ席: ${[...this.agent.seats].map((i) => seatTag(r, i)).join("・")}。味方との相談は盤上のピンだけです。`,
+      );
+    }
+    if (r.status === "playing" && r.moveCount > prev.moveCount && r.lastMove) {
+      const lm = r.lastMove;
+      this.agent.event("move", `${r.moveCount}手目 ${seatTag(r, lm.seat)} ${this.agent.seats.has(lm.seat) ? "あなた" : r.seats[lm.seat].name}: ${toCoord(r.size, lm.point)}`);
+    }
+    if (r.status === "ended" && prev.status === "playing" && r.result) {
+      const res = r.result;
+      const text = res.reason === "resign" ? `${res.winner === 1 ? "黒" : "白"}の中押し勝ち` : `黒${res.black} 白${res.white}+コミ${res.komi} で${res.winner === 1 ? "黒" : "白"}の勝ち`;
+      this.agent.event("game_end", `終局しました: ${text}(${r.moveCount}手)。座標を使って振り返ってかまいません。`);
+    }
+    if (r.moveCount !== prev.moveCount || r.status !== prev.status) {
+      const turn = r.status === "playing" ? `次は${seatTag(r, r.turnSeat)}の番` : r.status === "ended" ? "終局" : "対局前";
+      this.agent.situation(gameFromView(r), `${r.moveCount}手まで(${turn})。アゲハマ 黒${r.captures.black} 白${r.captures.white}。X=黒 O=白`);
+    }
+    this.narrated = { status: r.status, moveCount: r.moveCount };
   }
 
   /** 教育モード: あなた(黒1) + 先生2人 対 CPU3人 */
   private startLearn() {
-    const learn = new LearnSession((m) => this.receive(m));
+    const learn = new LearnSession((m) => this.receive(m), this.agent);
     this.learn = learn;
     this.localRoom = learn.room;
     try {
@@ -334,7 +514,7 @@ export class GoApp extends HTMLElement {
     learn.sitDown(this.name);
     void learn.preload();
     // 前に先生リンクを作っていれば、つなぎ直しておく(エージェントの登録は1回でよいように)
-    if (AgentLink.saved()) void learn.linkAgent().catch(() => {});
+    if (AgentLink.saved()) void this.linkAgent(false).catch(() => {});
   }
 
   private onCoach(e: CoachEvent) {
@@ -348,10 +528,8 @@ export class GoApp extends HTMLElement {
       if (e.on && this.myTurn()) void learn.hint();
     } else if (e.t === "select") {
       this.reviewSel = e.moveIndex;
-    } else if (e.t === "agent-link") {
-      learn.linkAgent(e.renew).catch((err) => alert(err instanceof Error ? err.message : String(err)));
-    } else if (e.t === "agent-unlink") {
-      learn.unlinkAgent();
+    } else if (e.t === "agent-link" || e.t === "agent-unlink") {
+      this.onAgentBox(e);
     } else if (e.t === "ask") {
       learn.ask(e.text);
     }
@@ -387,6 +565,7 @@ export class GoApp extends HTMLElement {
     else {
       this.clockOffset = m.room.serverNow - Date.now();
       this.room = m.room;
+      this.narrate(m.room);
       this.render();
     }
   }
@@ -472,7 +651,7 @@ export class GoApp extends HTMLElement {
     if (learn && r.status === "waiting") {
       msg = "あなたは黒1、黒2・黒3は先生(森先生・林先生)です。相手の強さと碁盤を選んで始めましょう。時間制限はありません。";
     } else if (learn && r.status === "playing" && !mine) {
-      msg = `${seatLabel(r, r.turnSeat)} の番<span class="hint">盤をタップすると先生にピンで提案できます</span>`;
+      msg = `${seatLabel(r, r.turnSeat, this.agent.seats)} の番<span class="hint">盤をタップすると先生にピンで提案できます</span>`;
     } else if (r.status === "waiting") {
       msg =
         this.conn?.kind === "match"
@@ -483,7 +662,7 @@ export class GoApp extends HTMLElement {
     } else if (r.status === "playing") {
       msg = mine
         ? `<b class="you">あなたの番です</b>`
-        : `${seatLabel(r, r.turnSeat)} の番` + (r.you.seat !== null ? `<span class="hint">盤をタップすると味方にピンで合図できます</span>` : "");
+        : `${seatLabel(r, r.turnSeat, this.agent.seats)} の番` + (r.you.seat !== null ? `<span class="hint">盤をタップすると味方にピンで合図できます</span>` : "");
     } else if (r.result) {
       const w = r.result.winner === 1 ? "黒" : "白";
       msg =
@@ -500,14 +679,16 @@ export class GoApp extends HTMLElement {
         const idx = r.moveCount + k;
         const color = idx % 2 === 0 ? 0 : 3;
         const seat = color + (Math.floor(idx / 2) % 3);
-        order.push(`<li class="${seat === r.you.seat ? "me" : ""} c${color ? 2 : 1}">${seatLabel(r, seat)}</li>`);
+        order.push(`<li class="${seat === r.you.seat ? "me" : ""} c${color ? 2 : 1}">${seatLabel(r, seat, this.agent.seats)}</li>`);
       }
     }
     this.$("#order").innerHTML = order.join("");
 
     const locked = this.conn?.kind === "match" || !!learn;
-    (this.$("#black") as TeamPanel).data = { room: r, color: 1, locked };
-    (this.$("#white") as TeamPanel).data = { room: r, color: 2, locked };
+    const agent = { canSeat: this.agentCanSeat(r), seats: [...this.agent.seats] };
+    (this.$("#black") as TeamPanel).data = { room: r, color: 1, locked, agent };
+    (this.$("#white") as TeamPanel).data = { room: r, color: 2, locked, agent };
+    this.renderAgentBox();
     const myColor = r.you.seat === null ? null : r.seats[r.you.seat].color;
     const review = learn && this.reviewSel !== null ? learn.reviews.find((e) => e.moveIndex === this.reviewSel) : undefined;
     if (learn && review) {
@@ -547,9 +728,7 @@ export class GoApp extends HTMLElement {
         thinking: learn.thinking,
         aiState: learn.aiState,
         selected: this.reviewSel,
-        agent: learn.agent
-          ? { state: learn.agent.state, active: learn.agent.agentActive, name: learn.agent.agentName, command: learn.agent.command, error: learn.agent.error }
-          : null,
+        agent: this.agentInfo(),
       };
 
     // 操作ボタン
@@ -669,6 +848,8 @@ button.on { background:#e8463c; border-color:#e8463c; color:#fff; }
 button.danger { color:var(--danger); }
 .sub { color:var(--sub); }
 button.small { padding:4px 10px; font-size:12px; }
+#agent-btn.live { border-color:var(--accent); color:var(--accent); }
+#agentbox { width:100%; max-width:640px; background:var(--panel); border-radius:10px; padding:2px 12px 10px; box-sizing:border-box; }
 .code { letter-spacing:.12em; font-family:ui-monospace, monospace; }
 .tag { font-size:12px; background:var(--accent); color:#fff; border-radius:4px; padding:2px 8px; }
 header a { color:var(--accent); font-size:13px; }

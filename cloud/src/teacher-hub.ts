@@ -133,7 +133,7 @@ export class TeacherHub {
     const turn = this.pendingTurn;
     if (!turn || this.now() - turn.at > TURN_TTL_MS) {
       this.pendingTurn = null;
-      return "今は先生の番ではありません(時間切れの場合は KataGo の最善手で打ち済みです)。";
+      return "今はあなたの番ではありません(時間切れの場合は KataGo の最善手で打ち済みです)。";
     }
     const m = String(move ?? "").trim().toUpperCase();
     const c = turn.candidates.find((c) => c.move.toUpperCase() === m);

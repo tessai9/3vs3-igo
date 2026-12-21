@@ -4,7 +4,11 @@ import type { RoomView } from "../shared/protocol.js";
 export class TeamPanel extends HTMLElement {
   private root = this.attachShadow({ mode: "open" });
 
-  set data(d: { room: RoomView; color: 1 | 2; locked?: boolean }) {
+  /**
+   * agent: 外部AIエージェントを座らせられる席(canSeat)と、いまエージェントが座っている席(seats)。
+   * エージェントの席は、待機中に「🤖」で座らせ、「外す」で戻せる
+   */
+  set data(d: { room: RoomView; color: 1 | 2; locked?: boolean; agent?: { canSeat: number[]; seats: number[] } }) {
     const { room, color } = d;
     const base = color === 1 ? 0 : 3;
     // クイックマッチでは席はサーバーが決めるので、座る・立つボタンは出さない
@@ -15,13 +19,16 @@ export class TeamPanel extends HTMLElement {
       const seat = base + i;
       const isTurn = playing && room.turnSeat === seat;
       const isYou = room.you.seat === seat;
-      const label = s.kind === "cpu" ? esc(s.name) : esc(s.name) + (s.online ? "" : " (切断中)");
-      const sit = waiting && !isYou && s.kind === "cpu" ? `<button data-seat="${seat}">ここに座る</button>` : "";
+      const isAgent = !!d.agent?.seats.includes(seat);
+      const label = isAgent ? "🤖 AIエージェント" : s.kind === "cpu" ? esc(s.name) : esc(s.name) + (s.online ? "" : " (切断中)");
+      const sit = waiting && !isYou && !isAgent && s.kind === "cpu" ? `<button data-seat="${seat}">ここに座る</button>` : "";
+      const canAgent = room.status === "waiting" && !isYou && !!d.agent?.canSeat.includes(seat);
+      const agentBtn = !canAgent ? "" : isAgent ? `<button data-agent="${seat}" data-on="">外す</button>` : `<button data-agent="${seat}" data-on="1" title="AIエージェントを座らせる">🤖</button>`;
       const stand = waiting && isYou ? `<button data-stand>立つ</button>` : "";
-      return `<li class="${isTurn ? "turn" : ""} ${isYou ? "you" : ""} ${s.kind}">
+      return `<li class="${isTurn ? "turn" : ""} ${isYou ? "you" : ""} ${s.kind} ${isAgent ? "agent" : ""}">
         <span class="no">${i + 1}</span>
         <span class="name">${label}${isYou ? '<em>あなた</em>' : ""}</span>
-        ${sit}${stand}
+        ${sit}${stand}${agentBtn}
       </li>`;
     });
 
@@ -37,6 +44,7 @@ export class TeamPanel extends HTMLElement {
              border: 2px solid transparent; min-height: 30px; }
         li.turn { border-color: var(--accent); background: var(--accent-bg); }
         li.cpu .name { color: var(--sub); }
+        li.agent .name { color: var(--fg); }
         .no { width: 20px; height: 20px; border-radius: 50%; background: var(--chip); font-size: 12px;
               display: grid; place-items: center; flex: none; }
         .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -50,6 +58,11 @@ export class TeamPanel extends HTMLElement {
 
     this.root.querySelectorAll<HTMLButtonElement>("button[data-seat]").forEach((b) =>
       b.addEventListener("click", () => this.fire({ t: "sit", seat: Number(b.dataset.seat) })),
+    );
+    this.root.querySelectorAll<HTMLButtonElement>("button[data-agent]").forEach((b) =>
+      b.addEventListener("click", () =>
+        this.dispatchEvent(new CustomEvent("agent-seat", { detail: { seat: Number(b.dataset.agent), on: !!b.dataset.on }, bubbles: true, composed: true })),
+      ),
     );
     this.root.querySelector("button[data-stand]")?.addEventListener("click", () => this.fire({ t: "stand" }));
   }
