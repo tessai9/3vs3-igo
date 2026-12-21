@@ -3,7 +3,7 @@
 import { esc } from "./team-panel.js";
 import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentInfo } from "./agent-box.js";
 
-const TEACHER_INTRO = "Claude Code など、MCP を使えるAIエージェントが森先生・林先生になります。手の強さは KataGo のまま、エージェントが候補手から選び、講評や質問への答えを話します。相手チームの席にも座らせられます(待機中に相手の席の🤖)。費用はエージェント側の契約だけです。";
+const TEACHER_INTRO = "スマホの Claude アプリや Meta Muse など、MCP を使えるAIエージェントが森先生・林先生になります。手の強さは KataGo のまま、エージェントが候補手から選び、講評や質問への答えを話します。相手チームの席にも座らせられます(待機中に相手の席の🤖)。費用はエージェント側の契約だけです。";
 import { GRADE_LABEL } from "../shared/coach.js";
 import { TEACHER_NAMES, type CoachMsg, type ReviewEntry } from "./learn.js";
 

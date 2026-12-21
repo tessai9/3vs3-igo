@@ -1,6 +1,6 @@
 // 教育モードのブラウザ側で、外部AIエージェントの先生リンク(Workers の TeacherLinkDO)につなぐ。
 // リンクの id は端末に覚えておくので、エージェント側の MCP 登録は一度だけでよい。
-import type { HostMsg, LinkMsg } from "../shared/agent.js";
+import { formatJoinCode, isJoinCode, type HostMsg, type LinkMsg } from "../shared/agent.js";
 import { API_ORIGIN, WS_ORIGIN } from "./config.js";
 
 const STORE_KEY = "go3v3.teacher.link";
@@ -22,10 +22,11 @@ export class AgentLink {
 
   constructor(readonly id: string) {}
 
-  /** 前に作ったリンク(あれば) */
+  /** 前に作ったリンク(あれば)。参加コードの無い古い形式(20文字の id)は使わない */
   static saved(): string | null {
     try {
-      return localStorage.getItem(STORE_KEY);
+      const id = localStorage.getItem(STORE_KEY);
+      return id && isJoinCode(id) ? id : null;
     } catch {
       return null;
     }
@@ -48,8 +49,29 @@ export class AgentLink {
     return id;
   }
 
+  /** 参加コード(ABCD-EFGH) */
+  get code() {
+    return formatJoinCode(this.id);
+  }
+
+  /** スマホの Claude アプリ(カスタムコネクタ)や Meta Muse に一度登録する、共通の MCP の URL */
+  static get sharedUrl() {
+    return `${API_ORIGIN}/mcp`;
+  }
+
+  /** このリンク専用の MCP の URL(Claude Code 用) */
   get mcpUrl() {
     return `${API_ORIGIN}/api/teacher/${this.id}/mcp`;
+  }
+
+  /** エージェントに送る頼み文 */
+  prompt(role: "teach" | "play"): string {
+    const what = role === "teach" ? "先生として" : "プレイヤーとして";
+    return (
+      `go3v3(3人対3人の囲碁アプリ)の対局に、${what}参加してください。` +
+      `go3v3 の MCP サーバー(${AgentLink.sharedUrl}、認証なし)を使い、参加コード ${this.code} で join を呼んでから、` +
+      `対局が終わるまで wait_for_event を繰り返してください(your_turn には play_move で答えます)。`
+    );
   }
 
   /** Claude Code に登録するコマンド */

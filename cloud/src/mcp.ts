@@ -1,7 +1,9 @@
-// 先生リンクの MCP サーバー(Streamable HTTP の、セッションを持たない最小限の実装)。
-// POST で JSON-RPC を1つ受けて、JSON で1つ返す(SSE は使わない)。
-// Claude Code なら: claude mcp add --transport http go3v3-teacher https://<host>/api/teacher/<id>/mcp
-import { AGENT_SAY_MAX } from "../../src/shared/agent.js";
+// エージェントリンクの MCP サーバー(Streamable HTTP の、セッションを持たない最小限の実装)。
+// POST で JSON-RPC を1つ受けて、JSON で1つ返す(SSE は使わない)。入口は2つ:
+// - 共通の入口 https://<host>/mcp : スマホの Claude アプリ(カスタムコネクタ)や Meta Muse に一度登録すれば使い回せる。
+//   どの対局かは、各ツールの code(画面に出る参加コード)で指定する
+// - リンクごとの入口 https://<host>/api/teacher/<id>/mcp : Claude Code の claude mcp add 用(code は要らない)
+import { AGENT_SAY_MAX, isJoinCode, normalizeJoinCode } from "../../src/shared/agent.js";
 import type { TeacherHub } from "./teacher-hub.js";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -9,7 +11,7 @@ const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const WAIT_DEFAULT = 20;
 const WAIT_MAX = 25;
 
-export const INSTRUCTIONS = `3人対3人の囲碁アプリ「go3v3」に、あなたはプレイヤーとして参加しています。役割は2通りです。
+export const INSTRUCTIONS = `3人対3人の囲碁アプリ「go3v3」に、あなたはプレイヤーとして参加します。画面に出る参加コード(例 ABCD-EFGH)を利用者から受け取り、まず join を呼んでください(共通の入口では、どのツールにも code を付けます)。役割は2通りです。
 ・教育モード: 生徒(黒1)と組む先生(黒2の森先生・黒3の林先生)。講評・方針・質問への答えを say で話します。相手チームの席を任されることもあります。
 ・CPU対戦・友達部屋: 任された席(相手チームのことも、味方のこともあります)を打つプレイヤー。どの席かは game_start と your_turn に書いてあります。
 共通の決まり:
@@ -39,7 +41,12 @@ const PLAY_PROMPT = `${INSTRUCTIONS}
    move・game_start・game_end は局面を把握するための情報です。game_end では say でひと言あいさつしてもよい。
 3. 1 に戻る。次の対局が始まれば game_start が来ます。`;
 
-const TOOLS = [
+const BASE_TOOLS = [
+  {
+    name: "join",
+    description: "参加コードの対局につながる。最初に1回呼ぶ。役割の説明と今の局面を返す。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
   {
     name: "wait_for_event",
     description: "対局の新しい出来事(game_start / your_turn / move / student_move / opponent_move / teacher_move / hint_request / question / game_end)を待って受け取る。最大25秒待ち、何も無ければ空で返る。最後に今の盤面も付く。",
@@ -82,15 +89,34 @@ const TOOLS = [
   },
 ];
 
-type Json = Record<string, unknown>;
-type RpcReq = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Json };
+const CODE_PROP = { code: { type: "string", description: "go3v3 の画面に出る参加コード(例 ABCD-EFGH)" } };
+
+/** 共通の入口では、どのツールにも参加コードを必須で付ける */
+function toolsFor(withCode: boolean) {
+  if (!withCode) return BASE_TOOLS;
+  return BASE_TOOLS.map((t) => ({
+    ...t,
+    inputSchema: {
+      ...t.inputSchema,
+      properties: { ...CODE_PROP, ...t.inputSchema.properties },
+      required: ["code", ...((t.inputSchema as { required?: string[] }).required ?? [])],
+    },
+  }));
+}
+
+export type Json = Record<string, unknown>;
+export type RpcReq = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Json };
 
 const ok = (id: RpcReq["id"], result: unknown) => ({ jsonrpc: "2.0", id, result });
 const err = (id: RpcReq["id"], code: number, message: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
 const text = (t: string, isError = false) => ({ content: [{ type: "text", text: t }], ...(isError ? { isError: true } : {}) });
 
 /** JSON-RPC を1つ処理する。通知(id なし)なら null */
-export async function handleRpc(req: RpcReq, hub: TeacherHub): Promise<Json | null> {
+/**
+ * JSON-RPC を1つ処理する。通知(id なし)なら null。
+ * hub が null なのは共通の入口(tools/call は呼び出し側でリンクへ回すので、ここには来ない)
+ */
+export async function handleRpc(req: RpcReq, hub: TeacherHub | null): Promise<Json | null> {
   if (!req || typeof req !== "object" || typeof req.method !== "string") return err(null, -32600, "invalid request");
   const isNotification = req.id === undefined;
   const p = (req.params ?? {}) as Json;
@@ -99,7 +125,7 @@ export async function handleRpc(req: RpcReq, hub: TeacherHub): Promise<Json | nu
     case "initialize": {
       const asked = String(p.protocolVersion ?? "");
       const info = (p.clientInfo ?? {}) as Json;
-      hub.touchAgent(typeof info.name === "string" ? info.name : undefined);
+      hub?.touchAgent(typeof info.name === "string" ? info.name : undefined);
       return ok(req.id, {
         protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0],
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
@@ -110,7 +136,7 @@ export async function handleRpc(req: RpcReq, hub: TeacherHub): Promise<Json | nu
     case "ping":
       return ok(req.id, {});
     case "tools/list":
-      return ok(req.id, { tools: TOOLS });
+      return ok(req.id, { tools: toolsFor(!hub) });
     case "prompts/list":
       return ok(req.id, {
         prompts: [
@@ -124,6 +150,7 @@ export async function handleRpc(req: RpcReq, hub: TeacherHub): Promise<Json | nu
       return ok(req.id, { description: p.name === "teach" ? "go3v3 の先生" : "go3v3 のプレイヤー", messages: [{ role: "user", content: { type: "text", text: prompt } }] });
     }
     case "tools/call":
+      if (!hub) return err(req.id, -32602, "code が必要です");
       hub.touchAgent();
       return ok(req.id, await callTool(String(p.name ?? ""), (p.arguments ?? {}) as Json, hub));
     default:
@@ -133,6 +160,14 @@ export async function handleRpc(req: RpcReq, hub: TeacherHub): Promise<Json | nu
 
 async function callTool(name: string, args: Json, hub: TeacherHub) {
   switch (name) {
+    case "join": {
+      const host = hub.hostConnected ? "" : "\n(生徒・プレイヤーのブラウザは今つながっていません。開くのを待ってください)";
+      return text(
+        `参加しました。ここから対局が終わるまで wait_for_event を繰り返し呼び、your_turn には play_move で答えてください。` +
+          `教育モードなら先生(森先生・林先生)、それ以外は任された席のプレイヤーです。役割は game_start と your_turn に書いてあります。${host}\n\n` +
+          (hub.situation ? `--- 今の局面 ---\n${hub.situation}` : "(まだ対局の情報がありません)"),
+      );
+    }
     case "wait_for_event": {
       const sec = Math.min(WAIT_MAX, Math.max(1, Number(args.timeout_seconds) || WAIT_DEFAULT));
       const evs = await hub.wait(sec * 1000);
@@ -160,8 +195,11 @@ async function callTool(name: string, args: Json, hub: TeacherHub) {
   }
 }
 
+export type RpcHandler = (req: RpcReq) => Promise<Json | null>;
+
 /** HTTP の入口。1件か配列(古い版のバッチ)を受ける */
-export async function handleMcpHttp(req: Request, hub: TeacherHub): Promise<Response> {
+export async function handleMcpHttp(req: Request, handle: RpcHandler | TeacherHub): Promise<Response> {
+  const h: RpcHandler = typeof handle === "function" ? handle : (r) => handleRpc(r, handle);
   if (req.method === "GET") return new Response("SSE is not supported", { status: 405, headers: { allow: "POST, DELETE" } });
   if (req.method === "DELETE") return new Response(null, { status: 204 });
   if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
@@ -174,9 +212,23 @@ export async function handleMcpHttp(req: Request, hub: TeacherHub): Promise<Resp
     return Response.json(err(null, -32700, "parse error"), { status: 400 });
   }
   if (Array.isArray(body)) {
-    const out = (await Promise.all(body.slice(0, 16).map((b) => handleRpc(b as RpcReq, hub)))).filter((x) => x);
+    const out = (await Promise.all(body.slice(0, 16).map((b) => h(b as RpcReq)))).filter((x) => x);
     return out.length ? Response.json(out) : new Response(null, { status: 202 });
   }
-  const res = await handleRpc(body as RpcReq, hub);
+  const res = await h(body as RpcReq);
   return res ? Response.json(res) : new Response(null, { status: 202 });
+}
+
+/**
+ * 共通の入口の1件ぶん。tools/call は参加コードのリンク(Durable Object)へ回し、それ以外はここで答える。
+ * forward は、そのコードのリンクへ JSON-RPC を渡して答えを返す(リンクが無ければ null)
+ */
+export async function handleSharedRpc(req: RpcReq, forward: (code: string, req: RpcReq) => Promise<Json | null | undefined>): Promise<Json | null> {
+  if (req?.method !== "tools/call" || req.id === undefined) return handleRpc(req, null);
+  const args = ((req.params ?? {}) as Json).arguments as Json | undefined;
+  const code = normalizeJoinCode(String(args?.code ?? ""));
+  if (!isJoinCode(code)) return ok(req.id, text("code に、go3v3 の画面に出ている参加コード(例 ABCD-EFGH)を入れてください。", true));
+  const res = await forward(code, req);
+  if (res === undefined) return ok(req.id, text(`参加コード ${code} の対局が見つかりません。画面のコードを確かめるか、作り直してもらってください。`, true));
+  return res;
 }

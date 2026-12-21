@@ -17,9 +17,10 @@ async function rpc(url, method, params) {
 }
 
 const { id } = await (await fetch(`${BASE}/api/teacher`, { method: "POST" })).json();
-assert.match(id, /^[a-z0-9]{20}$/);
+assert.match(id, /^[A-HJKMNP-Z2-9]{8}$/);
 const mcp = `${BASE}/api/teacher/${id}/mcp`;
 assert.equal((await fetch(`${BASE}/api/teacher/aaaaaaaaaaaaaaaaaaaa/mcp`, { method: "POST", body: "{}" })).status, 404);
+assert.equal((await fetch(`${BASE}/api/teacher/ZZZZ-ZZZZ/mcp`, { method: "POST", body: "{}" })).status, 404);
 
 // ブラウザ役
 const host = new WebSocket(`${WS}/api/teacher/${id}/ws`);
@@ -54,6 +55,21 @@ await waitMsg((m) => m.t === "play" && m.req === 1 && m.move === "E5" && m.comme
 const said = await rpc(mcp, "tools/call", { name: "say", arguments: { text: "いい調子です", teacher: "林先生" } });
 assert.equal(said.isError, undefined);
 await waitMsg((m) => m.t === "say" && m.teacher === 1 && m.text === "いい調子です");
+
+// 共通の入口(スマホのエージェント用): 参加コードをツールに付けて呼ぶ。ハイフン・小文字でもよい
+const shared = `${BASE}/mcp`;
+const sinit = await rpc(shared, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "phone", version: "1" } });
+assert.equal(sinit.serverInfo.name, "go3v3-teacher");
+const stools = await rpc(shared, "tools/list", {});
+assert.ok(stools.tools.every((t) => t.inputSchema.required.includes("code")));
+const code = `${id.slice(0, 4)}-${id.slice(4)}`.toLowerCase();
+const joined = await rpc(shared, "tools/call", { name: "join", arguments: { code } });
+assert.match(joined.content[0].text, /参加しました/);
+const said2 = await rpc(shared, "tools/call", { name: "say", arguments: { code, text: "スマホからこんにちは" } });
+assert.equal(said2.isError, undefined);
+await waitMsg((m) => m.t === "say" && m.text === "スマホからこんにちは");
+const missing = await rpc(shared, "tools/call", { name: "join", arguments: { code: "ZZZZ-ZZZZ" } });
+assert.equal(missing.isError, true);
 
 host.close();
 console.log("teacher link e2e ok");
