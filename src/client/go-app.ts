@@ -12,7 +12,8 @@ import { IS_NATIVE, WS_ORIGIN, inviteUrl } from "./config.js";
 import { AI_LEVELS, NnCpu, type AiLevel, type AiStatus } from "./nn-cpu.js";
 import "./coach-panel.js";
 import type { CoachEvent, CoachPanel } from "./coach-panel.js";
-import { LearnSession, OPP_LEVELS, type OppLevel } from "./learn.js";
+import { LearnSession, OPP_LEVELS, TEACHER_NAMES, type OppLevel } from "./learn.js";
+import { GRADE_LABEL } from "../shared/coach.js";
 import { AgentLink } from "./agent-link.js";
 import { AgentSeats } from "./agent-seats.js";
 import { AgentProxy, gameFromView, seatTag } from "./agent-proxy.js";
@@ -77,6 +78,7 @@ export class GoApp extends HTMLElement {
   private proxies = new Map<number, AgentProxy>();
   private showAgentBox = false;
   private agentWasActive = false;
+  private boxAgentWasActive = false;
   private narrated = { status: "", moveCount: 0 };
 
   connectedCallback() {
@@ -95,7 +97,7 @@ export class GoApp extends HTMLElement {
                 .join("")}</select></label><span id="aistat" class="conn ok"></span>`
             : ""
         }
-        <button id="agent-btn" class="small" hidden>🤖 エージェント</button>
+        <button id="agent-btn" class="small" hidden>🤖 エージェント ▾</button>
         <span id="conn" class="conn">接続中…</span>
       </header>
       <go-lobby id="lobby" hidden></go-lobby>
@@ -105,6 +107,7 @@ export class GoApp extends HTMLElement {
         <team-panel id="black"></team-panel>
         <div class="center">
           <go-board id="board"></go-board>
+          <div id="latest" hidden></div>
           <div id="controls"></div>
           <div id="agentbox" hidden></div>
           <coach-panel id="coach" hidden></coach-panel>
@@ -460,12 +463,30 @@ export class GoApp extends HTMLElement {
     return [];
   }
 
+  /** 教育モード: 先生のいちばん新しい言葉を盤のすぐ下に出す(打つたびにチャットまでスクロールしなくて済むように) */
+  private renderLatest(learn: LearnSession) {
+    const el = this.$("#latest") as HTMLElement;
+    const ms = [...learn.messages].reverse().filter((x) => x.teacher >= 0);
+    // 評価の札(いちばん新しいもの)と、言葉(いちばん新しいもの)を並べる。エージェントの言葉は札より少し遅れて届く
+    const g = ms.find((x) => x.grade);
+    const t = ms.find((x) => x.text);
+    el.hidden = !g && !t;
+    if (el.hidden) return;
+    const grade = g ? `<span class="g ${g.grade}">${GRADE_LABEL[g.grade!]}</span><span class="at">${g.moveIndex! + 1}手目</span>` : "";
+    const text = t ? `<span class="tx"><b class="t${t.teacher}">${TEACHER_NAMES[t.teacher]}${t.ai ? " AI" : ""}</b> ${esc(t.text)}</span>` : "";
+    el.innerHTML = grade + text;
+  }
+
   private renderAgentBox() {
     const box = this.$("#agentbox") as HTMLElement;
     const usable = !this.learn && (!!this.localRoom || this.conn?.kind === "friend");
     (this.$("#agent-btn") as HTMLElement).hidden = !usable;
     (this.$("#agent-btn") as HTMLElement).classList.toggle("live", this.agent.active);
+    // エージェントが参加したら手順の表示はたたむ
+    if (this.agent.active && !this.boxAgentWasActive) this.showAgentBox = false;
+    this.boxAgentWasActive = this.agent.active;
     box.hidden = !usable || !this.showAgentBox;
+    (this.$("#agent-btn") as HTMLElement).textContent = `🤖 エージェント${this.agent.active ? "(参加中)" : ""} ${this.showAgentBox ? "▴" : "▾"}`;
     if (box.hidden) return;
     const info = this.agentInfo();
     box.innerHTML = `<style>${AGENT_BOX_CSS}</style>${agentBoxHtml(
@@ -727,7 +748,8 @@ export class GoApp extends HTMLElement {
       hoverColor: mine && !this.pinMode ? myColor : null,
       pinHover: r.status === "playing" && r.you.seat !== null && (!mine || this.pinMode),
     };
-    if (learn)
+    if (learn) {
+      this.renderLatest(learn);
       (this.$("#coach") as CoachPanel).data = {
         status: r.status,
         messages: learn.messages,
@@ -740,6 +762,7 @@ export class GoApp extends HTMLElement {
         selected: this.reviewSel,
         agent: this.agentInfo(),
       };
+    }
 
     // 操作ボタン
     const c = this.$("#controls");
@@ -859,6 +882,14 @@ button.danger { color:var(--danger); }
 .sub { color:var(--sub); }
 button.small { padding:4px 10px; font-size:12px; }
 #agent-btn.live { border-color:var(--accent); color:var(--accent); }
+#latest { width:100%; max-width:640px; box-sizing:border-box; background:var(--accent-bg); border-radius:10px; padding:6px 10px;
+  font-size:13px; display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; min-height:34px; }
+#latest b { font-size:12px; margin-right:4px; } #latest b.t0 { color:#e8463c; } #latest b.t1 { color:#7a5af5; }
+#latest .at { font-size:11px; color:var(--sub); } #latest .tx { flex-basis:100%; }
+#latest .g { font-size:11px; padding:1px 6px; border-radius:4px; color:#fff; background:#888; }
+#latest .g.best { background:#1f9d63; } #latest .g.good { background:#3a8fd6; } #latest .g.ok { background:#8a8a8a; }
+#latest .g.dubious { background:#d68910; } #latest .g.bad { background:#c0392b; }
+#latest .tx:empty { display:none; }
 #agentbox { width:100%; max-width:640px; background:var(--panel); border-radius:10px; padding:2px 12px 10px; box-sizing:border-box; }
 .code { letter-spacing:.12em; font-family:ui-monospace, monospace; }
 .tag { font-size:12px; background:var(--accent); color:#fff; border-radius:4px; padding:2px 8px; }
