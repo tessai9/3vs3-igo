@@ -28,12 +28,12 @@ test("出来事は wait で1回だけ渡り、来るまで待つ", async () => {
 
 test("play_move は候補手だけ受け付け、1回でおしまい", () => {
   const { h, sent } = hub();
-  assert.match(h.play("D4")!, /先生の番ではありません/);
+  assert.match(h.play("D4")!, /あなたの番ではありません/);
   h.fromHost({ t: "turn", req: 7, teacher: 1, text: "番です", candidates: [{ move: "E5", winrate: 0.6 }, { move: "C3", winrate: 0.55 }] });
   assert.match(h.play("A1")!, /E5, C3/);
   assert.equal(h.play("c3", "右下を固めます"), null);
   assert.deepEqual(sent.at(-1), { t: "play", req: 7, move: "C3", comment: "右下を固めます" });
-  assert.match(h.play("E5")!, /先生の番ではありません/);
+  assert.match(h.play("E5")!, /あなたの番ではありません/);
   h.dispose();
 });
 
@@ -41,7 +41,7 @@ test("時間切れの先生の番には打てない", () => {
   const { h, tick } = hub();
   h.fromHost({ t: "turn", req: 1, teacher: 0, text: "", candidates: [{ move: "E5", winrate: 0.6 }] });
   tick(31_000);
-  assert.match(h.play("E5")!, /先生の番ではありません/);
+  assert.match(h.play("E5")!, /あなたの番ではありません/);
   h.dispose();
 });
 

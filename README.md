@@ -10,7 +10,7 @@
 - 死に石は判定しないので、取り切ってから終局する
 - 空席や切断した席はCPUが代わりに打つ
 - 「先生と学ぶ」を選ぶと、先生役のAI2人と組んで、ヒントや講評をもらいながら対局できる(試作)
-- 「先生と学ぶ」では、Claude Code など MCP を使えるAIエージェントを先生として招ける([docs/ai-teacher.md](docs/ai-teacher.md))
+- Claude Code など MCP を使えるAIエージェントを、先生・対局相手・味方として席に座らせられる([docs/ai-teacher.md](docs/ai-teacher.md))
 
 ## どこで遊べるか
 

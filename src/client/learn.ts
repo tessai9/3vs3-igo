@@ -7,8 +7,8 @@ import { adviceTalk, areaName, describeMove, explainMove, GRADE_LABEL, gradeMove
 import { Room } from "../shared/room.js";
 import type { ServerMsg } from "../shared/protocol.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
-import { AGENT_MOVE_WAIT_MS, boardText, parseCoord, stripCoords, toCoord, type AgentCandidate, type LinkMsg } from "../shared/agent.js";
-import { AgentLink } from "./agent-link.js";
+import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
+import { AgentSeats, candidateLines, candidatesOf } from "./agent-seats.js";
 
 export type OppLevel = "easy" | "normal" | "strong";
 export const OPP_LEVELS: Record<OppLevel, string> = {
@@ -83,12 +83,13 @@ export class LearnSession {
   private gameNo = 0;
   private reviewTurn = 0;
   /** 外部AIエージェントの先生(つないでいれば) */
-  agent: AgentLink | null = null;
-  private agentReq = 0;
   private agentWasActive = false;
-  private agentTurns = new Map<number, (m: { move: string; comment?: string } | null) => void>();
 
-  constructor(private send: (m: ServerMsg) => void) {
+  /** 外部AIエージェント(先生の席は、つながっていれば常にエージェント。相手の席は選んだものだけ) */
+  constructor(
+    private send: (m: ServerMsg) => void,
+    readonly agent: AgentSeats = new AgentSeats(),
+  ) {
     this.room = new Room("learn", {
       moveSeconds: 0,
       cpuDelayMs: 900,
@@ -161,64 +162,30 @@ export class LearnSession {
 
   /** エージェントが今つながっていて、先生役をしているか */
   get agentActive(): boolean {
-    return !!this.agent?.agentActive;
+    return this.agent.active;
   }
 
-  /** 先生リンクにつなぐ(id が無ければ作る) */
-  async linkAgent(create = false) {
-    let id = AgentLink.saved();
-    if (!id || create) id = await AgentLink.create();
-    this.agent?.close();
-    const link = new AgentLink(id);
-    this.agent = link;
-    let wasOpen = false;
-    link.onChange = () => {
-      // つながったら今の局面を渡しておく
-      if (link.state === "open" && !wasOpen) this.sendSituation();
-      wasOpen = link.state === "open";
-      this.onUpdate();
-    };
-    link.onMessage = (m) => this.onAgent(m);
-    link.connect();
-    this.sendSituation();
-  }
-
-  unlinkAgent(forget = false) {
-    this.agent?.close();
-    this.agent = null;
-    if (forget) AgentLink.forget();
-    for (const r of this.agentTurns.values()) r(null);
-    this.agentTurns.clear();
-    this.onUpdate();
-  }
-
-  private onAgent(m: LinkMsg) {
+  /** 中継からのメッセージ(着手の答えは AgentSeats が受ける) */
+  onAgent(m: LinkMsg) {
     if (m.t === "say") {
       const playing = this.room.snapshot().status === "playing";
       this.say(m.teacher === 1 ? 1 : 0, playing ? stripCoords(m.text) : m.text, { ai: true });
-    } else if (m.t === "play") {
-      const r = this.agentTurns.get(m.req);
-      this.agentTurns.delete(m.req);
-      r?.({ move: m.move, comment: m.comment });
     } else if (m.t === "agent" && m.active !== this.agentWasActive) {
       this.agentWasActive = m.active;
       this.say(-1, m.active ? `AIエージェント${m.name ? `(${m.name})` : ""}が先生として参加しました。` : "AIエージェントの先生が離れました。いつもの先生に戻ります。");
     }
   }
 
-  /** エージェントに出来事を知らせる(つながっていなければ何もしない) */
   private toAgent(kind: string, text: string) {
-    if (this.agent?.state === "open") this.agent.send({ t: "event", kind, text });
+    this.agent.event(kind, text);
   }
 
-  private sendSituation() {
-    if (this.agent?.state !== "open") return;
+  sendSituation() {
     const g = this.room.gameClone();
     const snap = this.room.snapshot();
     const turn = this.room.turnSeat();
     const who = snap.status !== "playing" ? (snap.status === "ended" ? "終局" : "対局前") : `次は${seatName(turn)}の番`;
-    const text = `${g.moves.length}手まで(${who})。アゲハマ 黒${g.captures[1]} 白${g.captures[2]}。X=黒(あなたたち) O=白(相手)\n${boardText(g)}`;
-    this.agent.send({ t: "situation", text });
+    this.agent.situation(g, `${g.moves.length}手まで(${who})。アゲハマ 黒${g.captures[1]} 白${g.captures[2]}。X=黒(生徒と先生) O=白(相手)`);
   }
 
   /** 生徒から先生への質問(エージェントがいるときだけ) */
@@ -321,10 +288,20 @@ export class LearnSession {
 
   private async cpu(game: Game, seat: number): Promise<number | null> {
     if (TEACHER_SEATS.includes(seat)) return this.teacherMove(game, seat);
-    return this.opponentMove(game);
+    return this.opponentMove(game, seat);
   }
 
-  private async opponentMove(game: Game): Promise<number | null> {
+  private async opponentMove(game: Game, seat: number): Promise<number | null> {
+    if (this.agent.plays(seat)) {
+      // エージェントが相手の席: 強さの設定に合わせたネットの候補から選ぶ
+      try {
+        const ev = await loadEvaluator((this.oppLevel === "strong" ? AI_LEVELS.b10 : AI_LEVELS.b6).model!);
+        const r = await this.agent.pick(game, ev, `相手チームの白${seat - 2}(あなたが相手役として打ちます。生徒たち黒チームの対戦相手)`, {
+          visits: this.oppLevel === "easy" ? 8 : this.oppLevel === "normal" ? 32 : 80,
+        });
+        if (r) return r.move;
+      } catch {}
+    }
     if (this.oppLevel === "easy") return cpuMove(game);
     const level = this.oppLevel === "normal" ? AI_LEVELS.b6 : AI_LEVELS.b10;
     try {
@@ -380,37 +357,12 @@ export class LearnSession {
 
   /** エージェントに、KataGo の候補手から選んでもらう。時間内に答えが無ければ null */
   private async askAgentMove(game: Game, teacher: number, a: Analysis, pin: number | null): Promise<{ move: number | null; comment: string } | null> {
-    const bestWin = LearnSession.bestWin(a);
-    const best = LearnSession.bestMove(a);
-    // 最善から勝率8%以内の手だけ渡す(先生の強さは KataGo のまま)
-    const cands: AgentCandidate[] = [];
-    for (const c of a.candidates) {
-      const w = c.move === best ? bestWin : LearnSession.winOf(a, c.move);
-      if (w === null || bestWin - w >= 0.08) continue;
-      cands.push({ move: toCoord(game.size, c.move), winrate: w });
-      if (cands.length >= 5) break;
-    }
-    if (!cands.length) cands.push({ move: toCoord(game.size, best), winrate: bestWin });
-    const req = ++this.agentReq;
-    const lines = cands.map((c) => {
-      const p = parseCoord(game.size, c.move);
-      const why = p === undefined ? "" : describeMove(game, p).join("、");
-      return `- ${c.move}: 黒の勝率${pct(c.winrate)}${why ? `(${why})` : ""}`;
-    });
-    const pinText = pin !== null ? `\n生徒がピンで ${toCoord(game.size, pin)} を提案しています${cands.some((c) => c.move === toCoord(game.size, pin)) ? "(候補に入っています)" : "(候補外なので打てません。理由をやさしく伝えてください)"}。` : "";
-    const text = `${TEACHER_NAMES[teacher]}(黒${teacher + 2})の番です(${game.moves.length + 1}手目)。KataGo の候補手(上から読みの多い順):\n${lines.join("\n")}${pinText}\n${Math.round(AGENT_MOVE_WAIT_MS / 1000)}秒以内に play_move で1つ選んでください。`;
-    const answer = new Promise<{ move: string; comment?: string } | null>((resolve) => {
-      this.agentTurns.set(req, resolve);
-      setTimeout(() => {
-        if (this.agentTurns.delete(req)) resolve(null);
-      }, AGENT_MOVE_WAIT_MS);
-    });
-    this.agent!.send({ t: "turn", req, teacher, text, candidates: cands });
-    const r = await answer;
-    if (!r) return null;
-    const move = parseCoord(game.size, r.move);
-    if (move === undefined || (move !== null && !game.tryPlay(move).ok)) return null;
-    return { move, comment: stripCoords(r.comment ?? "") };
+    const cands = candidatesOf(game, a);
+    const pinCoord = pin !== null ? toCoord(game.size, pin) : "";
+    const pinText = pin !== null ? `\n生徒がピンで ${pinCoord} を提案しています${cands.some((c) => c.move === pinCoord) ? "(候補に入っています)" : "(候補外なので打てません。理由をやさしく伝えてください)"}。` : "";
+    const text = `${TEACHER_NAMES[teacher]}(黒${teacher + 2})の番です(${game.moves.length + 1}手目)。あなたが先生として打ちます。KataGo の候補手(上から読みの多い順、勝率は黒から見た値):\n${candidateLines(game, cands)}${pinText}`;
+    const r = await this.agent.request(game, text, cands, undefined, teacher);
+    return r ? { move: r.move, comment: stripCoords(r.comment) } : null;
   }
 
   // ---- 講評 ----
