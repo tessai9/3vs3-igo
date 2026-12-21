@@ -25,8 +25,8 @@ test("盤の文字表示: 最後の手を括弧で囲む", () => {
 });
 
 test("対局中のチャットから座標を伏せる", () => {
-  assert.equal(stripCoords("D4に打ちましょう"), "(ここ)に打ちましょう");
-  assert.equal(stripCoords("3-4の小目"), "(ここ)の小目");
+  assert.equal(stripCoords("D4に打ちましょう"), "ここに打ちましょう");
+  assert.equal(stripCoords("3-4の小目"), "ここの小目");
   assert.equal(stripCoords("右上を広げます"), "右上を広げます");
   assert.equal(stripCoords("KataGoで勝率60%"), "KataGoで勝率60%");
 });

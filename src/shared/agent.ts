@@ -73,8 +73,8 @@ export function boardText(game: Game): string {
 /** 対局中のチャットから座標らしいものを消す(場所は反省会で見せる約束のため) */
 export function stripCoords(text: string): string {
   return text
-    .replace(/(?<![A-Za-z0-9])[A-HJ-Ta-hj-t](?:1[0-9]|[1-9])(?![0-9A-Za-z])/g, "(ここ)")
-    .replace(/(?<![0-9])\d{1,2}\s*[-－の]\s*\d{1,2}(?![0-9])/g, "(ここ)");
+    .replace(/(?<![A-Za-z0-9])[A-HJ-Ta-hj-t](?:1[0-9]|[1-9])(?![0-9A-Za-z])/g, "ここ")
+    .replace(/(?<![0-9])\d{1,2}\s*[-－の]\s*\d{1,2}(?![0-9])/g, "ここ");
 }
 
 // ---- 中継とブラウザのあいだのメッセージ ----

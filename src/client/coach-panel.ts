@@ -36,10 +36,15 @@ export class CoachPanel extends HTMLElement {
   private root = this.attachShadow({ mode: "open" });
   private lastTop = -1;
   private showAgent = false;
+  private agentWasActive = false;
   private last: CoachPanelProps | null = null;
 
   set data(d: CoachPanelProps) {
     this.last = d;
+    // エージェントが参加したら手順の表示はたたむ(チャットが下に押し出されないように)
+    const active = !!d.agent?.active;
+    if (active && !this.agentWasActive) this.showAgent = false;
+    this.agentWasActive = active;
     // 作り直しで質問欄の入力が消えないよう、値とフォーカスを引き継ぐ
     const q = this.root.querySelector<HTMLInputElement>("#q");
     const qValue = q?.value ?? "";
@@ -92,7 +97,7 @@ export class CoachPanel extends HTMLElement {
         <h2>先生</h2>
         <span class="state">${state}</span>
         <label><input type="checkbox" id="auto" ${d.autoHint ? "checked" : ""}> 毎手、先生が方針を話す</label>
-        <button id="agent-toggle" class="${d.agent?.active ? "on" : ""}">🤖 AIエージェント先生${d.agent?.active ? "(参加中)" : ""}</button>
+        <button id="agent-toggle" class="${d.agent?.active ? "on" : ""}">🤖 AIエージェント先生${d.agent?.active ? "(参加中)" : ""} ${this.showAgent ? "▴ たたむ" : "▾"}</button>
       </div>
       ${this.showAgent ? agentBoxHtml(d.agent, TEACHER_INTRO) : ""}
       ${review}
