@@ -26,6 +26,7 @@ trap 'stop' EXIT
 
 start
 node test/e2e.mjs
+node test/e2e-teacher.mjs
 OUT=$(node test/e2e-restart.mjs before)
 stop
 start

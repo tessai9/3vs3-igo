@@ -15,26 +15,43 @@ export interface CoachPanelProps {
   aiState: "loading" | "ready" | "none";
   /** 振り返りで選んでいる手(moveIndex)。null は今の局面 */
   selected: number | null;
+  /** 外部AIエージェントの先生リンク(作っていなければ null) */
+  agent: { state: "off" | "connecting" | "open" | "error"; active: boolean; name: string; command: string; error: string } | null;
 }
 
-export type CoachEvent = { t: "auto-hint"; on: boolean } | { t: "select"; moveIndex: number | null };
+export type CoachEvent =
+  | { t: "auto-hint"; on: boolean }
+  | { t: "select"; moveIndex: number | null }
+  /** 先生リンクにつなぐ(renew なら作り直す) */
+  | { t: "agent-link"; renew: boolean }
+  | { t: "agent-unlink" }
+  | { t: "ask"; text: string };
 
 const AVATAR = ["森", "林"];
 
 export class CoachPanel extends HTMLElement {
   private root = this.attachShadow({ mode: "open" });
   private lastTop = -1;
+  private showAgent = false;
+  private last: CoachPanelProps | null = null;
 
   set data(d: CoachPanelProps) {
+    this.last = d;
+    // 作り直しで質問欄の入力が消えないよう、値とフォーカスを引き継ぐ
+    const q = this.root.querySelector<HTMLInputElement>("#q");
+    const qValue = q?.value ?? "";
+    const qFocus = !!q && this.root.activeElement === q;
     const msgs = d.messages
       .slice()
       .reverse()
       .map((m) => {
+        const me = m.teacher === -2;
         const who = m.teacher < 0 ? "" : `<span class="av t${m.teacher}">${AVATAR[m.teacher]}</span>`;
-        const name = m.teacher < 0 ? "" : `<b>${TEACHER_NAMES[m.teacher]}</b>`;
+        const name = me ? `<b>あなた</b>` : m.teacher < 0 ? "" : `<b>${TEACHER_NAMES[m.teacher]}${m.ai ? `<span class="ai" title="AIエージェント">AI</span>` : ""}</b>`;
         const grade = m.grade ? `<span class="g ${m.grade}">${GRADE_LABEL[m.grade]}</span>` : "";
         const at = m.moveIndex !== undefined ? `<span class="at">${m.moveIndex + 1}手目</span>` : "";
-        return `<li class="${m.teacher < 0 ? "sys" : ""}">${who}<div class="bubble">${name}${grade}${at}<p>${esc(m.text)}</p></div></li>`;
+        const body = m.text ? `<p>${esc(m.text)}</p>` : "";
+        return `<li class="${me ? "me" : m.teacher < 0 ? "sys" : ""}">${who}<div class="bubble">${name}${grade}${at}${body}</div></li>`;
       })
       .join("");
 
@@ -72,9 +89,36 @@ export class CoachPanel extends HTMLElement {
         <h2>先生</h2>
         <span class="state">${state}</span>
         <label><input type="checkbox" id="auto" ${d.autoHint ? "checked" : ""}> 毎手、先生が方針を話す</label>
+        <button id="agent-toggle" class="${d.agent?.active ? "on" : ""}">🤖 AIエージェント先生${d.agent?.active ? "(参加中)" : ""}</button>
       </div>
+      ${this.showAgent ? agentBox(d) : ""}
       ${review}
+      ${d.agent?.active ? `<form id="ask" class="ask"><input id="q" maxlength="200" placeholder="先生に質問する(例: さっきの手はなぜ悪手?)" autocomplete="off"><button>送る</button></form>` : ""}
       <ul class="msgs">${msgs}</ul>`;
+    const nq = this.root.querySelector<HTMLInputElement>("#q");
+    if (nq) {
+      nq.value = qValue;
+      if (qFocus) nq.focus();
+    }
+    this.root.querySelector("#ask")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = this.root.querySelector<HTMLInputElement>("#q")!;
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      this.fire({ t: "ask", text });
+    });
+    this.root.querySelector("#agent-toggle")!.addEventListener("click", () => {
+      this.showAgent = !this.showAgent;
+      if (this.last) this.data = this.last;
+    });
+    this.root.querySelector("#agent-link")?.addEventListener("click", () => this.fire({ t: "agent-link", renew: false }));
+    this.root.querySelector("#agent-renew")?.addEventListener("click", () => this.fire({ t: "agent-link", renew: true }));
+    this.root.querySelector("#agent-unlink")?.addEventListener("click", () => this.fire({ t: "agent-unlink" }));
+    this.root.querySelector("#agent-copy")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget as HTMLButtonElement;
+      void navigator.clipboard?.writeText(d.agent?.command ?? "").then(() => (btn.textContent = "コピーしました"));
+    });
 
     (this.root.querySelector("#auto") as HTMLInputElement).addEventListener("change", (e) =>
       this.fire({ t: "auto-hint", on: (e.target as HTMLInputElement).checked }),
@@ -93,6 +137,27 @@ export class CoachPanel extends HTMLElement {
   private fire(e: CoachEvent) {
     this.dispatchEvent(new CustomEvent("coach", { detail: e, bubbles: true, composed: true }));
   }
+}
+
+/** AIエージェントの先生を招く手順 */
+function agentBox(d: CoachPanelProps): string {
+  const a = d.agent;
+  const intro = `<p>Claude Code など、MCP を使えるAIエージェントが森先生・林先生になります。手の強さは KataGo のまま、エージェントが候補手から選び、講評や質問への答えを話します。費用はエージェント側の契約だけです。</p>`;
+  if (!a || a.state === "off") return `<div class="agent">${intro}<button id="agent-link" class="primary">招待リンクを作る</button></div>`;
+  const status =
+    a.state === "error" ? `<span class="bad">${esc(a.error)}</span>`
+    : a.state === "connecting" ? "リンクにつないでいます…"
+    : a.active ? `<b>参加中</b>${a.name ? `(${esc(a.name)})` : ""}`
+    : "エージェントの参加を待っています";
+  return `<div class="agent">${intro}
+    <p class="st">状態: ${status}</p>
+    <ol>
+      <li>パソコンのターミナルで実行(最初の1回だけ):<code>${esc(a.command)}</code><button id="agent-copy">コピー</button></li>
+      <li>Claude Code で <code>/mcp__go3v3-teacher__teach</code> と入力(または「go3v3の先生をして」と頼む)</li>
+      <li>参加中になったら、対局を始めてください</li>
+    </ol>
+    <p class="note">このリンクを知っている人は先生として話せます。人に見せないでください。</p>
+    <button id="agent-unlink">切断</button> <button id="agent-renew">リンクを作り直す</button></div>`;
 }
 
 /** 選んだ手の解説 */
@@ -133,6 +198,15 @@ li { display:flex; gap:8px; align-items:flex-start; }
 li.sys .bubble { background:var(--chip); }
 .av { flex:none; width:28px; height:28px; border-radius:50%; display:grid; place-items:center; color:#fff; font-weight:bold; font-size:13px; }
 .av.t0 { background:#e8463c; } .av.t1 { background:#7a5af5; }
+li.me { flex-direction:row-reverse; } li.me .bubble { background:var(--chip); flex:0 1 auto; }
+.ai { font-size:10px; font-weight:normal; margin-left:4px; padding:0 4px; border-radius:3px; background:#333; color:#fff; }
+#agent-toggle.on { border-color:var(--accent); }
+.agent { font-size:12px; margin-top:8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
+.agent p { margin:0 0 6px; } .agent ol { margin:4px 0 6px; padding-left:18px; } .agent li { margin-bottom:4px; display:list-item; }
+.agent code { display:block; word-break:break-all; background:var(--chip); padding:4px 6px; border-radius:4px; margin:2px 0; font-size:11px; }
+.agent .note { color:var(--sub); font-size:11px; } .agent .bad { color:var(--danger); }
+.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+.ask { display:flex; gap:6px; margin-top:8px; } .ask input { flex:1; font:inherit; font-size:13px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
 .bubble { background:var(--accent-bg); border-radius:10px; padding:6px 10px; font-size:13px; flex:1; }
 .bubble b { font-size:12px; margin-right:6px; }
 .bubble p { margin:2px 0 0; }
