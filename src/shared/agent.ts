@@ -12,6 +12,15 @@ export const AGENT_IDLE_MS = 90_000;
 /** エージェントの1発言の最大文字数 */
 export const AGENT_SAY_MAX = 300;
 
+// ---- 参加コード(スマホのエージェントに伝える短いコード) ----
+
+/** 紛らわしい文字(I L O 0 1)を除いた31文字 × 8桁。表示は ABCD-EFGH */
+export const JOIN_CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+export const isJoinCode = (s: string) => /^[A-HJKMNP-Z2-9]{8}$/.test(s);
+/** 入力のゆれ(小文字・ハイフン・空白)をならす */
+export const normalizeJoinCode = (s: string) => String(s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+export const formatJoinCode = (s: string) => (isJoinCode(s) ? `${s.slice(0, 4)}-${s.slice(4)}` : s);
+
 // ---- 座標(列は I を飛ばした A〜T、行は下から 1〜) ----
 
 const COLS = "ABCDEFGHJKLMNOPQRST";

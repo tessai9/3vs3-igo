@@ -364,7 +364,17 @@ export class GoApp extends HTMLElement {
 
   private agentInfo(): AgentInfo | null {
     const l = this.agent.link;
-    return l ? { state: l.state, active: l.agentActive, name: l.agentName, command: l.command, error: l.error } : null;
+    if (!l) return null;
+    return {
+      state: l.state,
+      active: l.agentActive,
+      name: l.agentName,
+      code: l.code,
+      sharedUrl: AgentLink.sharedUrl,
+      prompt: l.prompt(this.learn ? "teach" : "play"),
+      command: l.command,
+      error: l.error,
+    };
   }
 
   /** エージェントのリンクにつなぐ(前に作ったものがあれば使う。renew なら作り直す) */
@@ -460,7 +470,7 @@ export class GoApp extends HTMLElement {
     const info = this.agentInfo();
     box.innerHTML = `<style>${AGENT_BOX_CSS}</style>${agentBoxHtml(
       info,
-      "Claude Code など、MCP を使えるAIエージェントを、相手や味方の席に座らせられます。手は KataGo の候補からエージェントが選びます(時間内に選ばなければ KataGo の最善手)。友達部屋では、あなたのブラウザがエージェントの代わりにつなぎます(1席まで)。",
+      "スマホの Claude アプリや Meta Muse など、MCP を使えるAIエージェントを、相手や味方の席に座らせられます。手は KataGo の候補からエージェントが選びます(時間内に選ばなければ KataGo の最善手)。友達部屋では、あなたのブラウザがエージェントの代わりにつなぎます(1席まで)。",
       "play",
     )}`;
     wireAgentBox(box, info, (e) => this.onAgentBox(e));

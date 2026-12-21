@@ -17,22 +17,28 @@ Claude Code などの外部AIエージェントを MCP でつなぎ、盤の席�
 - **対局中は場所を教えすぎない**: 対局中、エージェントには KataGo の最善手の座標を渡しません(場所の言葉と狙いだけ)。エージェントの発言に座標が入っていたら「(ここ)」に置き換えます。座標を使ってよいのは終局後の反省会だけです
 - エージェントが離れると(90秒呼ばれないと)、いつものルールで話す先生に戻ります
 
-## つなぎ方(Claude Code の場合)
+## つなぎ方
 
-1. 教育モードは先生パネルの「🤖 AIエージェント先生」、CPU対戦・友達部屋は画面上の「🤖 エージェント」→「招待リンクを作る」
-2. 表示されたコマンドをパソコンのターミナルで実行(最初の1回だけ。リンクは端末に覚えておくので、次からは不要)
-   ```sh
-   claude mcp add --transport http go3v3-teacher https://go3v3.shimeji9.workers.dev/api/teacher/<id>/mcp
-   ```
-3. Claude Code で、先生なら `/mcp__go3v3-teacher__teach`、プレイヤーなら `/mcp__go3v3-teacher__play` と入力
+スマホで遊ぶ人が、スマホのエージェントだけでつなげるようにしています。
+
+1. 教育モードは先生パネルの「🤖 AIエージェント先生」、CPU対戦・友達部屋は画面上の「🤖 エージェント」→「参加コードを作る」。8文字の参加コード(例 `ABCD-EFGH`)が出ます。コードは端末に覚えておくので、次からはそのまま使えます
+2. **最初の1回だけ**、エージェントに go3v3 の MCP サーバー `https://go3v3.shimeji9.workers.dev/mcp`(認証なし)を登録します
+   - Claude: claude.ai の「設定 → コネクタ → カスタムコネクタを追加」で登録すると、スマホのアプリからも使えます
+   - Meta Muse など、URL を伝えれば自分でつなぐエージェント: 登録は不要です(頼み文に URL が入っています)
+3. 「Claude で開く」(頼み文を入れた新しい会話を開く)か「ほかのエージェントに送る」(スマホの共有シート)で、参加コード入りの頼み文をエージェントに送ります
 4. 「参加中」になったら、待機中に席の「🤖」でエージェントを座らせて(先生の席は不要)対局開始
 
-費用はエージェント側の契約だけで、サーバーは Workers の無料枠の中で動きます。リンクの URL を知っている人は先生として話せるので、人に見せないでください。
+パソコンの Claude Code では、従来どおりリンク専用の URL を `claude mcp add --transport http go3v3-teacher https://go3v3.shimeji9.workers.dev/api/teacher/<参加コード>/mcp` で登録し、`/mcp__go3v3-teacher__teach`(先生)か `/mcp__go3v3-teacher__play`(プレイヤー)を入力します。
+
+費用はエージェント側の契約だけで、サーバーは Workers の無料枠の中で動きます。参加コードを知っている人はエージェントとしてつなげるので、人に見せないでください(当て推量は、MCP の入口のレート制限で防いでいます)。
+
+チャット型のエージェント(Claude アプリなど)は、1回の返事で呼べるツールの数に上限があるので、長い対局の途中で止まることがあります。そのときは「続けて」と送ってください。止まっている間は KataGo が代わりに打ちます。
 
 ## しくみ
 
 ```
-ブラウザ(教育モード) ──WebSocket── TeacherLinkDO(Workers) ──MCP(Streamable HTTP)── エージェント
+ブラウザ ──WebSocket── TeacherLinkDO(Workers、参加コードごとに1つ) ──MCP(Streamable HTTP)── エージェント
+                                    ↑ 共通の入口 /mcp が、ツールの code を見てリンクへ回す
 ```
 
 - `src/shared/agent.ts`: 座標・盤の文字表示・座標の伏せ字・メッセージの型
@@ -45,10 +51,11 @@ Claude Code などの外部AIエージェントを MCP でつなぎ、盤の席�
 - `cloud/src/mcp.ts`: MCP サーバー(セッションなし、JSON で返す最小限の実装)
 - `cloud/src/teacher-do.ts`: リンク1本 = Durable Object 1つ。盤面や会話は保存せず、30日使われなければ消える
 
-MCP のツール:
+MCP のツール(共通の入口 `/mcp` では、どのツールにも `code` を付ける):
 
 | ツール | 内容 |
 | --- | --- |
+| `join` | 参加コードの対局につながる(最初に1回) |
 | `wait_for_event` | 出来事(game_start / your_turn / move / student_move / opponent_move / teacher_move / hint_request / question / game_end)を最大25秒待って受け取る。今の盤面も付く |
 | `get_situation` | 今の盤面と、自分の番なら候補手 |
 | `say` | 話す(300文字まで)。教育モードは先生のチャット、それ以外は画面に一言 |

@@ -1,50 +1,90 @@
 // 外部AIエージェント(MCP)を招く手順の表示。教育モードの先生パネルと、CPU対戦・友達部屋の両方で使う。
+// スマホで遊ぶ人が、スマホのエージェント(Claude アプリ・Meta Muse)だけでつなげることを優先する:
+//   一度だけ共通の MCP の URL を登録 → 毎回は「参加コード入りの頼み文」をエージェントに送るだけ
 import { esc } from "./team-panel.js";
 
 export interface AgentInfo {
   state: "off" | "connecting" | "open" | "error";
   active: boolean;
   name: string;
+  /** 参加コード(ABCD-EFGH) */
+  code: string;
+  /** 共通の MCP の URL */
+  sharedUrl: string;
+  /** エージェントに送る頼み文(役割ごと) */
+  prompt: string;
+  /** Claude Code 用のコマンド */
   command: string;
   error: string;
 }
 
 export type AgentBoxEvent = { t: "agent-link"; renew: boolean } | { t: "agent-unlink" };
 
-/** prompt はエージェントに入力してもらうプロンプト名(teach か play) */
-export function agentBoxHtml(a: AgentInfo | null, intro: string, prompt: "teach" | "play" = "teach"): string {
+/** Claude で頼み文を入れた新しい会話を開く URL(アプリが入っていればアプリで開く) */
+export const claudeUrl = (prompt: string) => `https://claude.ai/new?q=${encodeURIComponent(prompt)}`;
+
+/** role はエージェントの役割(先生 teach か プレイヤー play) */
+export function agentBoxHtml(a: AgentInfo | null, intro: string, role: "teach" | "play" = "teach"): string {
   const p = `<p>${esc(intro)}</p>`;
-  if (!a || a.state === "off") return `<div class="agent">${p}<button id="agent-link" class="primary">招待リンクを作る</button></div>`;
+  if (!a || a.state === "off") return `<div class="agent">${p}<button id="agent-link" class="primary">参加コードを作る</button></div>`;
   const status =
     a.state === "error" ? `<span class="bad">${esc(a.error)}</span>`
-    : a.state === "connecting" ? "リンクにつないでいます…"
+    : a.state === "connecting" ? "つないでいます…"
     : a.active ? `<b>参加中</b>${a.name ? `(${esc(a.name)})` : ""}`
     : "エージェントの参加を待っています";
-  const ask = prompt === "teach" ? "go3v3の先生をして" : "go3v3で一緒に打って";
   return `<div class="agent">${p}
     <p class="st">状態: ${status}</p>
+    <p class="code">参加コード <b>${esc(a.code)}</b></p>
     <ol>
-      <li>パソコンのターミナルで実行(最初の1回だけ):<code>${esc(a.command)}</code><button id="agent-copy">コピー</button></li>
-      <li>Claude Code で <code>/mcp__go3v3-teacher__${prompt}</code> と入力(または「${ask}」と頼む)</li>
-      <li>参加中になったら、${prompt === "teach" ? "対局を始めてください" : "待機中に席の「🤖」でエージェントを座らせてから対局を始めてください"}</li>
+      <li><b>最初の1回だけ</b>: エージェントに go3v3 を登録
+        <code>${esc(a.sharedUrl)}</code><button id="agent-copy-url">URLをコピー</button>
+        <span class="note">Claude: claude.ai の「設定 → コネクタ → カスタムコネクタを追加」に、名前 go3v3・この URL・認証なしで登録(スマホのアプリでもそのまま使えます)。Meta Muse など: 登録は不要で、次の頼み文に URL が入っています。</span></li>
+      <li>エージェントに頼む
+        <span class="btns"><a id="agent-open-claude" class="btn primary" href="${esc(claudeUrl(a.prompt))}" target="_blank" rel="noopener">Claude で開く</a><button id="agent-share">ほかのエージェントに送る</button></span>
+        <code class="prompt">${esc(a.prompt)}</code></li>
+      <li>参加中になったら、${role === "teach" ? "対局を始めてください" : "待機中に席の「🤖」でエージェントを座らせてから対局を始めてください"}</li>
     </ol>
-    <p class="note">このリンクを知っている人はエージェントとしてつなげます。人に見せないでください。</p>
-    <button id="agent-unlink">切断</button> <button id="agent-renew">リンクを作り直す</button></div>`;
+    <details><summary>パソコンの Claude Code で使う</summary>
+      <p>ターミナルで実行してから、Claude Code で <code>/mcp__go3v3-teacher__${role}</code>:</p>
+      <code>${esc(a.command)}</code><button id="agent-copy">コピー</button>
+    </details>
+    <p class="note">参加コードを知っている人はエージェントとしてつなげます。人に見せないでください。</p>
+    <button id="agent-unlink">切断</button> <button id="agent-renew">コードを作り直す</button></div>`;
 }
 
 export function wireAgentBox(root: ParentNode, a: AgentInfo | null, fire: (e: AgentBoxEvent) => void) {
   root.querySelector("#agent-link")?.addEventListener("click", () => fire({ t: "agent-link", renew: false }));
   root.querySelector("#agent-renew")?.addEventListener("click", () => fire({ t: "agent-link", renew: true }));
   root.querySelector("#agent-unlink")?.addEventListener("click", () => fire({ t: "agent-unlink" }));
-  root.querySelector("#agent-copy")?.addEventListener("click", (e) => {
+  const copy = (sel: string, text: string) =>
+    root.querySelector(sel)?.addEventListener("click", (e) => {
+      const btn = e.currentTarget as HTMLButtonElement;
+      void navigator.clipboard?.writeText(text).then(() => (btn.textContent = "コピーしました"));
+    });
+  copy("#agent-copy", a?.command ?? "");
+  copy("#agent-copy-url", a?.sharedUrl ?? "");
+  // スマホでは共有シートで Muse などのアプリに直接送る。共有できなければコピー
+  root.querySelector("#agent-share")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
-    void navigator.clipboard?.writeText(a?.command ?? "").then(() => (btn.textContent = "コピーしました"));
+    const text = a?.prompt ?? "";
+    try {
+      if (navigator.share) return await navigator.share({ text });
+    } catch {
+      return;
+    }
+    await navigator.clipboard?.writeText(text);
+    btn.textContent = "頼み文をコピーしました";
   });
 }
 
 export const AGENT_BOX_CSS = `
 .agent { font-size:12px; margin-top:8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
-.agent p { margin:0 0 6px; } .agent ol { margin:4px 0 6px; padding-left:18px; } .agent li { margin-bottom:4px; display:list-item; }
+.agent p { margin:0 0 6px; } .agent ol { margin:4px 0 6px; padding-left:18px; } .agent li { margin-bottom:8px; display:list-item; }
 .agent code { display:block; word-break:break-all; background:var(--chip); padding:4px 6px; border-radius:4px; margin:2px 0; font-size:11px; }
-.agent .note { color:var(--sub); font-size:11px; } .agent .bad { color:var(--danger); }
+.agent .note { display:block; color:var(--sub); font-size:11px; margin-top:2px; } .agent .bad { color:var(--danger); }
+.agent .code { font-size:13px; } .agent .code b { font-size:20px; letter-spacing:2px; margin-left:6px; font-family:ui-monospace,monospace; }
+.agent .btns { display:flex; gap:6px; flex-wrap:wrap; margin:4px 0; }
+.agent .btn { display:inline-block; font-size:12px; padding:4px 10px; border-radius:6px; text-decoration:none; border:1px solid var(--line); }
+.agent .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.agent details { margin:4px 0 6px; } .agent summary { cursor:pointer; color:var(--sub); }
 `;

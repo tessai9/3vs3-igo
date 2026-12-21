@@ -4,11 +4,14 @@
 //   GET  /api/rooms/:id/ws?name=&token=   (WebSocket) 対局部屋に入る
 //   POST /api/teacher              教育モードに外部AIエージェントを先生として招くリンクを作る
 //   GET  /api/teacher/:id/ws       (WebSocket) 教育モードのブラウザがリンクにつなぐ
-//   POST /api/teacher/:id/mcp      エージェントの MCP(Streamable HTTP)
+//   POST /api/teacher/:id/mcp      エージェントの MCP(Streamable HTTP、Claude Code 用。リンクごとの URL)
+//   POST /mcp                      エージェントの MCP の共通の入口(スマホの Claude アプリ・Meta Muse 用。参加コードで対局を選ぶ)
 // どの入口も、IPごとのレート制限(Workers Rate Limiting、無料プランで使える)をかける。
 // 旧UI向けの自由部屋ルート /ws?room= は、誰でも部屋をいくらでも作れてしまうので廃止した。
 // 対局の中身は既存の src/server/room.ts をそのまま Durable Object の中で動かす。
 import { inviteCode, isInviteCode } from "./queue.js";
+import { handleMcpHttp, handleSharedRpc, type Json } from "./mcp.js";
+import { JOIN_CODE_CHARS, isJoinCode, normalizeJoinCode } from "../../src/shared/agent.js";
 export { MatchmakerDO } from "./matchmaker-do.js";
 export { GameRoomDO } from "./room-do.js";
 export { TeacherLinkDO } from "./teacher-do.js";
@@ -40,11 +43,13 @@ async function limited(limiter: RateLimit | undefined, req: Request): Promise<bo
   return !success;
 }
 
-/** 先生リンクの id。知っている人だけがエージェントとしてつなげるので、推測できない長さにする(約103ビット) */
-function linkId(): string {
-  const abc = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const bytes = crypto.getRandomValues(new Uint8Array(20));
-  return Array.from(bytes, (b) => abc[b % 36]).join("");
+/**
+ * 新しいリンクの参加コード(8文字、約40ビット)。スマホでエージェントに伝えやすい長さにした。
+ * 当て推量は、MCP の入口のレート制限(IPごとに1分120回)があるので現実的でない
+ */
+function joinCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from(bytes, (b) => JOIN_CODE_CHARS[b % JOIN_CODE_CHARS.length]).join("");
 }
 
 export default {
@@ -69,17 +74,34 @@ export default {
     if (url.pathname === "/api/teacher" && req.method === "POST") {
       if (await limited(env.CREATE_LIMITER, req)) return tooMany();
       for (let i = 0; i < 3; i++) {
-        const id = linkId();
+        const id = joinCode();
         const r = await env.TEACHER.get(env.TEACHER.idFromName(id)).fetch("https://link/init", { method: "POST" });
         if (r.ok) return json({ id });
       }
       return json({ error: "could not create a link" }, 503);
     }
-    const t = url.pathname.match(/^\/api\/teacher\/([a-z0-9]{20})\/(ws|mcp)$/);
+    // 旧形式の20文字の id(Claude Code に登録済みのもの)と、8文字の参加コードのどちらでも入れる
+    const t = url.pathname.match(/^\/api\/teacher\/([a-z0-9]{20}|[A-Za-z0-9-]{8,9})\/(ws|mcp)$/);
     if (t) {
       // MCP の長い待ち(wait_for_event)も1回と数える。CONNECT_LIMITER は1分120回なので足りる
       if (!isWs && (await limited(env.CONNECT_LIMITER, req))) return tooMany();
-      return env.TEACHER.get(env.TEACHER.idFromName(t[1])).fetch(req);
+      const key = t[1].length === 20 ? t[1] : normalizeJoinCode(t[1]);
+      if (key.length !== 20 && !isJoinCode(key)) return new Response("not found", { status: 404 });
+      return env.TEACHER.get(env.TEACHER.idFromName(key)).fetch(req);
+    }
+    if (url.pathname === "/mcp") {
+      if (await limited(env.CONNECT_LIMITER, req)) return tooMany();
+      return handleMcpHttp(req, (rpc) =>
+        handleSharedRpc(rpc, async (code, r) => {
+          const res = await env.TEACHER.get(env.TEACHER.idFromName(code)).fetch("https://link/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(r),
+          });
+          if (res.status === 404) return undefined;
+          return res.status === 202 ? null : ((await res.json()) as Json);
+        }),
+      );
     }
     const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9-]{6,64})\/ws$/);
     if (m) {

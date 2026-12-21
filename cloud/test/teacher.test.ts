@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { TeacherHub } from "../src/teacher-hub.ts";
-import { handleRpc } from "../src/mcp.ts";
+import { handleRpc, handleSharedRpc } from "../src/mcp.ts";
 import type { LinkMsg } from "../../src/shared/agent.ts";
 
 function hub() {
@@ -72,7 +72,7 @@ test("MCP: initialize・tools/list・tools/call", async () => {
   assert.match(init.result.instructions, /座標/);
   assert.equal(await handleRpc({ jsonrpc: "2.0", method: "notifications/initialized" }, h), null);
   const list = (await handleRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, h)) as any;
-  assert.deepEqual(list.result.tools.map((t: any) => t.name), ["wait_for_event", "get_situation", "say", "play_move"]);
+  assert.deepEqual(list.result.tools.map((t: any) => t.name), ["join", "wait_for_event", "get_situation", "say", "play_move"]);
 
   h.fromHost({ t: "situation", text: "盤面" });
   h.fromHost({ t: "event", kind: "question", text: "なぜ?" });
@@ -89,4 +89,23 @@ test("MCP: initialize・tools/list・tools/call", async () => {
   const unknown = (await handleRpc({ jsonrpc: "2.0", id: 6, method: "nope" }, h)) as any;
   assert.equal(unknown.error.code, -32601);
   h.dispose();
+});
+
+test("MCP の共通の入口: 参加コード付きのツール、tools/call はコードのリンクへ回す", async () => {
+  const list = (await handleRpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, null)) as any;
+  for (const t of list.result.tools) assert.ok(t.inputSchema.required.includes("code"), t.name);
+  const init = (await handleSharedRpc({ jsonrpc: "2.0", id: 2, method: "initialize", params: {} }, async () => undefined)) as any;
+  assert.equal(init.result.serverInfo.name, "go3v3-teacher");
+
+  const seen: string[] = [];
+  const forward = async (code: string) => {
+    seen.push(code);
+    return code === "ABCDEFGH" ? { jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: "ok" }] } } : undefined;
+  };
+  const call = (code: string) => handleSharedRpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "join", arguments: { code } } }, forward) as Promise<any>;
+  assert.equal((await call("abcd-efgh")).result.content[0].text, "ok");
+  assert.deepEqual(seen, ["ABCDEFGH"]);
+  assert.match((await call("ZZZZ-ZZZZ")).result.content[0].text, /見つかりません/);
+  assert.match((await call("??")).result.content[0].text, /参加コード/);
+  assert.equal(seen.length, 2);
 });
