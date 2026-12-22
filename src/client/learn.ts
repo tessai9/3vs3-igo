@@ -3,7 +3,7 @@
 import { BLACK, Game } from "../shared/game.js";
 import { cpuMove } from "../shared/cpu.js";
 import { search, type Evaluator, type SearchResult } from "../shared/nn.js";
-import { adviceTalk, areaName, describeMove, explainMove, focusTalk, GRADE_LABEL, gradeMove, intentOf, isSettled, ownershipCells, planTalk, positionNotes, summarize, tendencies, toneOf, type Grade, type Intent, type MistakeInput } from "../shared/coach.js";
+import { adviceTalk, areaName, consultFacts, describeMove, placeName, explainMove, focusTalk, GRADE_LABEL, gradeMove, intentOf, isSettled, ownershipCells, planTalk, positionNotes, summarize, tendencies, toneOf, type Grade, type Intent, type MistakeInput } from "../shared/coach.js";
 import { Room } from "../shared/room.js";
 import type { ServerMsg } from "../shared/protocol.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
@@ -231,9 +231,90 @@ export class LearnSession {
   /** 生徒から先生への質問(エージェントがいるときだけ) */
   ask(text: string) {
     const t = text.trim().slice(0, 200);
-    if (!t || !this.agentActive) return;
+    if (!t) return;
     this.say(-2, t);
-    this.toAgent("question", `生徒からの質問: 「${t}」`);
+    if (this.agentActive) void this.sendQuestion(t);
+    else void this.ruleAnswer(t);
+  }
+
+  /** エージェントがいないとき: よくある相談(踏み込んでいい?・一段落?・どこが危ない?)に、KataGo の見立てで答える */
+  private async ruleAnswer(t: string) {
+    const game = this.room.gameClone();
+    if (this.room.snapshot().status !== "playing" || game.toPlay !== BLACK) return this.say(0, "あなたの番のときに聞いてくださいね。");
+    const a = await this.analyze(game);
+    if (!a) return this.say(-1, "AIが使えないので、先生は答えられません。");
+    const facts = consultFacts(game, a.ownership, a.winrate, a.candidates);
+    const pick = (head: string) => facts.find((f) => f.startsWith(head))?.replace(/^[^:]+: /, "") ?? "";
+    if (/踏み込|強気|入って|攻め/.test(t)) return this.say(0, `${pick("形勢")}。${pick("踏み込み")}。`);
+    if (/一段落|区切|終わ|手を抜/.test(t)) return this.say(0, `${pick("戦いの区切り")}。`);
+    const notes = positionNotes(game, a.ownership);
+    this.say(0, notes.length ? `${notes.slice(0, 2).join("。")}。` : `大きな弱点はありません。${pick("形勢")}。`);
+  }
+
+  /** 質問に、会話の流れと今の局面の見立てを付けてエージェントに渡す(踏み込んだ答えのため) */
+  private async sendQuestion(t: string) {
+    const game = this.room.gameClone();
+    const a = this.room.snapshot().status === "playing" ? await this.analyze(game) : null;
+    const talk = this.messages
+      .filter((m) => m.text)
+      .slice(-8)
+      .map((m) => `${m.teacher === -2 ? "生徒" : m.teacher === -1 ? "(案内)" : TEACHER_NAMES[m.teacher]}: ${m.text}`)
+      .join("\n");
+    const last = this.reviews.at(-1);
+    const view = a
+      ? `\n今の局面(${game.moves.length}手まで、次は${seatName(this.room.turnSeat())}の番): 黒の勝率${pct(game.toPlay === BLACK ? a.winrate : 1 - a.winrate)}。` +
+        `${game.toPlay === BLACK ? `盤の様子(黒から見て): ${positionNotes(game, a.ownership).join("。") || "大きな弱点はありません"}\n相談の材料: ${consultFacts(game, a.ownership, a.winrate, a.candidates).join(" / ")}` : ""}`
+      : "";
+    const lastText = last ? `\n生徒の直前の手: ${last.moveIndex + 1}手目 ${toCoord(game.size, last.point)}(${GRADE_LABEL[last.grade]}、勝率-${pct(last.loss)})` : "";
+    this.toAgent(
+      "question",
+      `生徒からの質問: 「${t}」${lastText}${view}\n最近の会話:\n${talk || "(なし)"}\n` +
+        `必要なら analyze で変化(例: 生徒の手や相手の応手を moves に入れる)を読んでから、KataGo の読みを根拠に踏み込んで答えてください。対局中は打つ点そのものは言いません。`,
+    );
+  }
+
+  /**
+   * 「この手どう?」: 生徒が考えた手を、打たずに先生に相談する。
+   * KataGo でその手の評価と、相手の応手を読んで、先生が理由つきで答える(もっと良い手の場所は言わない)
+   */
+  async askMove(point: number) {
+    if (this.room.turnSeat() !== STUDENT_SEAT || this.room.snapshot().status !== "playing") return;
+    const before = this.room.gameClone();
+    if (!before.tryPlay(point).ok) return this.say(-1, "そこには打てません。");
+    const idx = before.moves.length;
+    this.say(-2, `${placeName(before.size, point)}のこの点に打ったらどうですか?`);
+    const a = await this.analyze(before);
+    const after = before.clone();
+    after.play(point);
+    const b = await this.analyze(after);
+    if (!a || !b || this.room.gameClone().moves.length !== idx) return;
+    const best = LearnSession.bestMove(a);
+    const played = LearnSession.winOf(a, point) ?? 1 - b.winrate;
+    const loss = Math.max(0, LearnSession.bestWin(a) - played);
+    const grade = gradeMove(loss, point === best);
+    const reasons = describeMove(before, point);
+    const reply = LearnSession.bestMove(b);
+    const replyReasons = describeMove(after, reply);
+    const threat = reply !== null ? REPLY_TALK[intentOf(replyReasons)]?.(areaName(before.size, [reply])) ?? "" : "";
+    const focus = focusTalk(before, a.ownership, best, describeMove(before, best));
+    if (this.agentActive) {
+      this.toAgent(
+        "move_question",
+        `生徒が「${toCoord(before.size, point)}(${reasons.join("、") || "特になし"})に打ったらどう?」と聞いています(${idx + 1}手目の候補。まだ打っていません)。` +
+          `KataGo の評価: ${GRADE_LABEL[grade === "best" ? "good" : grade]}(最善と比べて勝率-${pct(loss)}、打った後の黒の勝率${pct(played)})。` +
+          `この手の後の相手(白)の最善の応手: ${toCoord(before.size, reply)}(${replyReasons.join("、") || "特になし"})。` +
+          `KataGo が今いちばん大事だと見ているのは「${focus}」。` +
+          `その手の良い所・気をつける所と、相手がどう来るかを、理由つきで2〜4文で答えてください。最善かどうか・もっと良い手の場所は言わないでください。必要なら analyze に moves: ["${toCoord(before.size, point)}"] を渡して続きを読めます。`,
+      );
+      return;
+    }
+    const good = grade === "best" || grade === "good";
+    this.say(
+      0,
+      good
+        ? `いい手だと思います。${reasons.length ? `${join(reasons)}、という狙いが良いですね。` : ""}${threat ? `打ったあとは、${threat.replace(/^この手だと、/, "")}` : ""}`
+        : `${GRADE_LABEL[grade]}くらいです。${threat}それより今は、${focus}を考えたいですね。`,
+    );
   }
 
   // ---- 解析 ----

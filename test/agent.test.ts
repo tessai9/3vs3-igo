@@ -66,3 +66,28 @@ test("代打ちの理由: 番が届かなかったときは通信切れと出す
   assert.match(agentStatusText({ ...base, last: { who: "森先生", moveNo: 9, by: "katago", delivered: false } }, now), /9手目\(森先生\)はエージェントに番が届かず\(通信切れ\) KataGo が代打ち/);
   assert.match(agentStatusText({ ...base, last: { who: "森先生", moveNo: 9, by: "katago", delivered: true } }, now), /返事が無く KataGo/);
 });
+
+test("analyze の文章: 勝率・地合い・候補手と読み筋・弱い石", async () => {
+  const { analysisText, applyMoves } = await import("../src/client/agent-analysis.ts");
+  const g = new Game(9);
+  const after = applyMoves(g, ["E5", "pass"]);
+  assert.ok(typeof after !== "string");
+  assert.equal(after.moves.length, 2);
+  assert.match(applyMoves(g, ["Z9"]) as string, /読めません/);
+  assert.match(applyMoves(g, ["E5", "E5"]) as string, /打てません/);
+  const own = new Float32Array(81).fill(0.2); // 黒番から見て黒が少し多い
+  const text = analysisText(g, {
+    move: 40,
+    visits: 120,
+    winrate: 0.62,
+    ownership: own,
+    candidates: [
+      { move: 40, visits: 80, prior: 0.5, winrate: 0.62, pv: [40, 30, 50] },
+      { move: 30, visits: 20, prior: 0.2, winrate: 0.55, pv: [30] },
+    ],
+  });
+  assert.match(text, /黒の勝率 62%/);
+  assert.match(text, /黒が約9目リード/);
+  assert.match(text, /1\. E5 勝率62%\(読み80\).*読み筋: E5 D6 F4/);
+  assert.match(text, /座標や最善手を生徒に言わないで/);
+});

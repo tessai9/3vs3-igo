@@ -32,6 +32,8 @@ interface AnsweredTurn {
 const MAX_EVENTS = 200;
 /** 1回の wait_for_event で渡す最大数(遅れて繋いだときに古いものまで渡さない) */
 const MAX_DELIVER = 24;
+/** analyze で、ブラウザの読みを待つ上限 */
+const ANALYZE_TIMEOUT_MS = 12_000;
 /** 同じ先生の同じ発言は、この時間内なら送り直しとみなして1回だけ出す */
 const SAY_DEDUP_MS = 120_000;
 /** 「最終応答」の知らせを送る最短の間隔 */
@@ -54,6 +56,9 @@ export class TeacherHub {
   private answered: AnsweredTurn | null = null;
   /** 最近の発言(返事が届かず送り直された say を二重に出さないため) */
   private recentSays: { key: string; at: number }[] = [];
+  /** analyze の答え待ち */
+  private analyses = new Map<number, (text: string | null) => void>();
+  private analyzeReq = 0;
   private lastAgentAt = 0;
   private lastSeenSent = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -80,6 +85,12 @@ export class TeacherHub {
         .filter((c) => c && typeof c.move === "string" && typeof c.winrate === "number");
       this.push("your_turn", m.text);
       this.pendingTurn = { req: Number(m.req), teacher: Number(m.teacher) === 1 ? 1 : 0, candidates, at: this.now(), seq: this.seq, deliveredAt: 0 };
+      return;
+    }
+    if (m.t === "analysis") {
+      const r = this.analyses.get(Number(m.req));
+      this.analyses.delete(Number(m.req));
+      r?.(String(m.text ?? "").slice(0, 6000));
       return;
     }
     if (m.t === "turn_expired") {
@@ -223,6 +234,25 @@ export class TeacherHub {
     return { ok: true, text: `打ちました(${c.move} を受け付けました)。` };
   }
 
+  /**
+   * KataGo に聞く: ブラウザに、今の局面から moves を打った局面を読んでもらい、その文章を返す。
+   * 読むのはブラウザ(生徒の端末)なので、つながっていなければ断る
+   */
+  async analyze(moves: unknown, timeoutMs = ANALYZE_TIMEOUT_MS): Promise<string> {
+    if (!this.hostConnected) return "生徒のブラウザがつながっていないので、読めません。";
+    if (this.analyses.size >= 2) return "前の analyze を読んでいる途中です。答えが返ってから呼んでください。";
+    const list = (Array.isArray(moves) ? moves : []).slice(0, 8).map((m) => String(m).slice(0, 8));
+    const req = ++this.analyzeReq;
+    const text = await new Promise<string | null>((resolve) => {
+      this.analyses.set(req, resolve);
+      setTimeout(() => {
+        if (this.analyses.delete(req)) resolve(null);
+      }, timeoutMs);
+      this.toHost({ t: "analyze", req, moves: list });
+    });
+    return text ?? "読み終わりませんでした(生徒の端末が忙しいか、つながりが切れています)。少しあとでもう一度呼んでください。";
+  }
+
   /** いま答えを待っている先生の番(get_situation 用) */
   turnInfo(): PendingTurn | null {
     const t = this.pendingTurn;
@@ -231,6 +261,8 @@ export class TeacherHub {
 
   dispose() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    for (const r of this.analyses.values()) r(null);
+    this.analyses.clear();
     for (const w of this.waiters) w();
   }
 }

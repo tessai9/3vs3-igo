@@ -33,6 +33,8 @@ export type CoachEvent =
   | { t: "ask"; text: string };
 
 const AVATAR = ["森", "林"];
+/** ワンタップで聞ける相談(エージェントがいなくても、KataGo の見立てで先生が答える) */
+const QUICK = ["強気に踏み込んでもいい?", "この戦いは一段落した?", "今どこが危ない?"];
 
 export class CoachPanel extends HTMLElement {
   private root = this.attachShadow({ mode: "open" });
@@ -104,7 +106,8 @@ export class CoachPanel extends HTMLElement {
       </div>
       ${this.showAgent ? agentBoxHtml(d.agent, TEACHER_INTRO) : ""}
       ${review}
-      ${d.agent?.active ? `<form id="ask" class="ask"><input id="q" maxlength="200" placeholder="先生に質問する(例: さっきの手はなぜ悪手?)" autocomplete="off"><button>送る</button></form>` : ""}
+      ${d.status === "playing" ? `<div class="quick">${QUICK.map((q) => `<button class="qk" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div>` : ""}
+      ${d.agent?.active ? `<form id="ask" class="ask"><input id="q" maxlength="200" placeholder="先生に相談する(例: ここで強気に踏み込んでもいい?)" autocomplete="off"><button>送る</button></form>` : ""}
       <ul class="msgs">${msgs}</ul>`;
     const nq = this.root.querySelector<HTMLInputElement>("#q");
     if (nq) {
@@ -119,6 +122,7 @@ export class CoachPanel extends HTMLElement {
       input.value = "";
       this.fire({ t: "ask", text });
     });
+    this.root.querySelectorAll<HTMLButtonElement>(".qk").forEach((b) => b.addEventListener("click", () => this.fire({ t: "ask", text: b.dataset.q! })));
     this.root.querySelector("#agent-toggle")!.addEventListener("click", () => {
       this.showAgent = !this.showAgent;
       if (this.last) this.data = this.last;
@@ -204,6 +208,7 @@ li.me { flex-direction:row-reverse; } li.me .bubble { background:var(--chip); fl
 .by { font-size:12px; margin:0 0 6px; color:var(--sub); } .by.done { color:var(--fg); font-weight:bold; }
 #agent-toggle.on { border-color:var(--accent); }
 .primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+.quick { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; } .qk { border-radius:14px; }
 .ask { display:flex; gap:6px; margin-top:8px; } .ask input { flex:1; font:inherit; font-size:13px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
 .bubble { background:var(--accent-bg); border-radius:10px; padding:6px 10px; font-size:13px; flex:1; }
 .bubble b { font-size:12px; margin-right:6px; }

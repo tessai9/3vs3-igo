@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Game } from "../src/shared/game.ts";
-import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, ownershipLoss, placeName, planTalk, summarize, positionNotes, weakGroups, cutPoints, focusTalk, tendencies, isSettled, ownershipCells } from "../src/shared/coach.ts";
+import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, ownershipLoss, placeName, planTalk, summarize, positionNotes, weakGroups, cutPoints, focusTalk, tendencies, isSettled, ownershipCells, consultFacts } from "../src/shared/coach.ts";
 import { Room } from "../src/shared/room.ts";
 import type { RoomView, ServerMsg } from "../src/shared/protocol.ts";
 
@@ -239,4 +239,25 @@ test("境界がほぼ決まれば終局して数えられる(死に石は所有�
   assert.deepEqual(ownershipCells([0.9, -0.9, 0.1]), [1, 2, 0]);
   // 序盤(空点が多い)は数えない
   assert.equal(isSettled(new Game(9), new Float32Array(81).fill(0.9)), false);
+});
+
+test("相談の材料: 劣勢なら強気、踏み込みの損、戦いが一段落したか", () => {
+  const g = new Game(9);
+  // 右下で戦いがあった直後(直近の手はすべて右下)
+  for (const p of [g.idx(6, 6), g.idx(7, 6), g.idx(6, 7), g.idx(7, 7)]) g.play(p);
+  const own = new Float32Array(81).fill(0);
+  for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) own[g.idx(x, y)] = -0.5; // 左上は相手の薄い模様
+  for (const p of [g.idx(6, 6), g.idx(6, 7), g.idx(7, 6), g.idx(7, 7)]) own[p] = g.board[p] === g.toPlay ? 0.9 : -0.9;
+  const away = [
+    { move: g.idx(2, 2), winrate: 0.35, visits: 40 }, // 最善は左上(相手の模様の中)
+    { move: g.idx(5, 5), winrate: 0.3, visits: 20 }, // 戦いの近く
+  ];
+  const f = consultFacts(g, own, 0.35, away);
+  assert.match(f[0], /劣勢なので、多少の危険を取ってでも強気に/);
+  assert.match(f[1], /差なし\(最善が踏み込む手\)。踏み込んでも損は小さい/);
+  assert.match(f[2], /一段落.*続けて打つと勝率-5%/);
+  // 最善が戦いの近くなら、まだ続いている
+  const near = consultFacts(g, own, 0.7, [away[1], away[0]].map((c, i) => ({ ...c, winrate: i ? 0.6 : 0.7 })));
+  assert.match(near[0], /優勢なので/);
+  assert.match(near[2], /まだ続いている.*手を抜いて別の場所に打つと勝率-10%/);
 });

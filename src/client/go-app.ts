@@ -20,6 +20,7 @@ import { AgentProxy, gameFromView, seatTag } from "./agent-proxy.js";
 import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentBoxEvent, type AgentInfo } from "./agent-box.js";
 import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
 import { loadEvaluator } from "./nn-cpu.js";
+import { runAnalysis } from "./agent-analysis.js";
 import type { Game } from "../shared/game.js";
 
 /** サーバーなし(GitHub Pages など)ではブラウザ内で部屋を動かし、CPUと対局する */
@@ -58,6 +59,8 @@ export class GoApp extends HTMLElement {
   private room: RoomView | null = null;
   private clockOffset = 0;
   private pinMode = false;
+  /** 教育モード: 次のタップは打たずに「この手どう?」と先生に相談する */
+  private askMoveMode = false;
   private name = loadName();
   /** オンライン時の接続先。null はロビー表示中 */
   private conn: OnlineConn | null = null;
@@ -422,6 +425,7 @@ export class GoApp extends HTMLElement {
 
   private onAgentMsg(m: LinkMsg) {
     if (this.agent.onLinkMsg(m)) return;
+    if (m.t === "analyze") return void this.answerAnalyze(m.req, m.moves);
     if (this.learn) return this.learn.onAgent(m);
     if (m.t === "say") {
       const playing = this.room?.status === "playing";
@@ -430,6 +434,19 @@ export class GoApp extends HTMLElement {
       this.agentWasActive = m.active;
       this.toast(m.active ? "AIエージェントがつながりました。待機中に席の🤖で座らせられます" : "AIエージェントが離れました(その席はCPUが打ちます)");
     }
+  }
+
+  /** エージェントの analyze: この端末の KataGo で読んで、文章で返す */
+  private async answerAnalyze(req: number, moves: string[]) {
+    const link = this.agent.link;
+    const game = this.learn ? this.learn.room.gameClone() : this.room ? gameFromView(this.room) : null;
+    let text: string;
+    try {
+      text = game ? await runAnalysis(game, await loadEvaluator(AI_LEVELS.b10.model!), Array.isArray(moves) ? moves : []) : "まだ対局が始まっていません。";
+    } catch (e) {
+      text = `読めませんでした: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    link?.send({ t: "analysis", req, text });
   }
 
   /** 席にエージェントを座らせる / 外す */
@@ -631,6 +648,11 @@ export class GoApp extends HTMLElement {
     // 自分の番でなければ、タップはピン(相談)になる。教育モードではピンを使わない(先生の番はすぐ来るので置く暇が無い)
     if (pin || this.pinMode || !this.myTurn()) {
       if (!this.learn) this.send({ t: "pin", point });
+    } else if (this.learn && this.askMoveMode) {
+      // 打たずに先生に相談する
+      this.askMoveMode = false;
+      this.render();
+      void this.learn.askMove(point);
     } else this.send({ t: "move", point });
   }
 
@@ -687,7 +709,7 @@ export class GoApp extends HTMLElement {
     const mine = this.myTurn();
     if (mine && this.lastTurnSeat !== r.moveCount) navigator.vibrate?.(80);
     this.lastTurnSeat = r.moveCount;
-    if (!mine) this.pinMode = false;
+    if (!mine) this.pinMode = this.askMoveMode = false;
 
     const learn = this.learn;
     if (r.status !== "ended") this.reviewSel = null;
@@ -698,6 +720,8 @@ export class GoApp extends HTMLElement {
       msg = "あなたは黒1、黒2・黒3は先生(森先生・林先生)です。相手の強さと碁盤を選んで始めましょう。時間制限はありません。";
     } else if (learn && r.status === "playing" && !mine) {
       msg = `${seatLabel(r, r.turnSeat, this.agent.seats)} の番`;
+    } else if (learn && r.status === "playing" && mine && this.askMoveMode) {
+      msg = `相談したい場所をタップしてください<span class="hint">まだ打ちません。先生がその手の良い所・気をつける所を答えます</span>`;
     } else if (r.status === "waiting") {
       msg =
         this.conn?.kind === "match"
@@ -820,6 +844,7 @@ export class GoApp extends HTMLElement {
         <button id="pass" ${mine ? "" : "disabled"}>パス</button>
         ${learn ? "" : `<button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>`}
         ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💬 先生に聞く</button>` : ""}
+        ${learn ? `<button id="askmove" class="${this.askMoveMode ? "on" : ""}" ${mine && learn.aiState === "ready" ? "" : "disabled"}>🤔 この手どう?</button>` : ""}
         ${learn?.canFinish ? `<button id="finish" class="primary" ${mine ? "" : "disabled"} title="KataGo の判定(死に石の判定込み)で数えて終局します">🏁 終局して数える</button>` : ""}
         <button id="resign" class="danger">投了</button>`;
       const ask = c.querySelector("#ask") as HTMLElement | null;
@@ -829,6 +854,12 @@ export class GoApp extends HTMLElement {
       if (pinBtn)
         pinBtn.onclick = () => {
           this.pinMode = !this.pinMode;
+          this.render();
+        };
+      const am = c.querySelector("#askmove") as HTMLElement | null;
+      if (am)
+        am.onclick = () => {
+          this.askMoveMode = !this.askMoveMode;
           this.render();
         };
       const fin = c.querySelector("#finish") as HTMLElement | null;

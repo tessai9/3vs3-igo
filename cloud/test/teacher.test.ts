@@ -97,6 +97,21 @@ test("say を送り直しても、画面には1回だけ出す", () => {
   h.dispose();
 });
 
+test("analyze はブラウザに読みを頼み、答えの文章を返す", async () => {
+  const { h, sent } = hub();
+  const p = h.analyze(["D4", 5, "pass"]);
+  const req = sent.at(-1) as Extract<LinkMsg, { t: "analyze" }>;
+  assert.equal(req.t, "analyze");
+  assert.deepEqual(req.moves, ["D4", "5", "pass"]);
+  h.fromHost({ t: "analysis", req: req.req, text: "黒の勝率 60%" });
+  assert.equal(await p, "黒の勝率 60%");
+  // 答えが来なければ時間切れの文章
+  assert.match(await h.analyze([], 20), /読み終わりませんでした/);
+  h.setHost(false);
+  assert.match(await h.analyze([]), /つながっていない/);
+  h.dispose();
+});
+
 test("say は長さを確かめ、ブラウザが無ければ断る", () => {
   const { h, sent } = hub();
   assert.equal(h.say(1, "いい手です"), null);
@@ -138,7 +153,7 @@ test("MCP: initialize・tools/list・tools/call", async () => {
   assert.match(init.result.instructions, /座標/);
   assert.equal(await handleRpc({ jsonrpc: "2.0", method: "notifications/initialized" }, h), null);
   const list = (await handleRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, h)) as any;
-  assert.deepEqual(list.result.tools.map((t: any) => t.name), ["join", "wait_for_event", "get_situation", "say", "play_move"]);
+  assert.deepEqual(list.result.tools.map((t: any) => t.name), ["join", "wait_for_event", "analyze", "get_situation", "say", "play_move"]);
 
   h.fromHost({ t: "situation", text: "盤面" });
   h.fromHost({ t: "event", kind: "question", text: "なぜ?" });

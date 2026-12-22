@@ -98,7 +98,9 @@ export type HostMsg =
   /** 今の局面(エージェントが get_situation で読む) */
   | { t: "situation"; text: string }
   /** 待ちきれず KataGo で打った(この番への play_move は「期限切れ」と答える) */
-  | { t: "turn_expired"; req: number };
+  | { t: "turn_expired"; req: number }
+  /** analyze の答え(KataGo の読みを文章にしたもの) */
+  | { t: "analysis"; req: number; text: string };
 
 /** 中継 → ブラウザ */
 export type LinkMsg =
@@ -108,4 +110,6 @@ export type LinkMsg =
   | { t: "say"; teacher: number; text: string }
   | { t: "play"; req: number; move: string; comment?: string }
   /** your_turn がエージェントに初めて渡った(ブラウザはここから期限を数え直せる) */
-  | { t: "delivered"; req: number };
+  | { t: "delivered"; req: number }
+  /** エージェントが KataGo に聞きたい(今の局面から moves を打った局面を読む) */
+  | { t: "analyze"; req: number; moves: string[] };

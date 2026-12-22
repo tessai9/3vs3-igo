@@ -501,3 +501,64 @@ export function isSettled(game: Game, own: ArrayLike<number>): boolean {
 export function ownershipCells(own: ArrayLike<number>): (0 | 1 | 2)[] {
   return Array.from(own, (v) => (v > 0.5 ? 1 : v < -0.5 ? 2 : 0));
 }
+
+// ---- 相談の材料(「強気に踏み込んでいい?」「この戦いは一段落?」に KataGo の数字で答えるため) ----
+
+export interface ConsultCandidate {
+  move: number | null;
+  /** 打つ側から見た勝率(読みが少なければ null) */
+  winrate: number | null;
+  visits: number;
+}
+
+/**
+ * 相談によくある問いへの、KataGo の見立て。own・winrate は手番側から見た値。
+ * 打つ点は言わず、「踏み込む手の中で一番良いもの」「戦いの続き」の勝率の差で話せるようにする
+ */
+export function consultFacts(game: Game, own: ArrayLike<number>, winrate: number, cands: ConsultCandidate[]): string[] {
+  const out: string[] = [];
+  const me = game.toPlay === 1 ? "黒" : "白";
+  const tone = toneOf(winrate);
+  out.push(
+    `形勢: ${me}の勝率${Math.round(winrate * 100)}%。` +
+      (tone === "bold" ? "劣勢なので、多少の危険を取ってでも強気に行く価値がある" : tone === "steady" ? "優勢なので、危険を減らして安全に打つのが良い" : "互角なので、無理をせず大きい所を"),
+  );
+  const ok = cands.filter((c) => c.winrate !== null && c.visits >= 2) as (ConsultCandidate & { winrate: number })[];
+  if (!ok.length) return out;
+  const best = ok[0];
+  // 相手の模様(手番側から見て所有が -0.25 より相手寄り)に踏み込む手
+  const deep = ok.find((c) => c.move !== null && own[c.move] < -0.25);
+  if (deep) {
+    const d = best.winrate - deep.winrate;
+    out.push(
+      `踏み込み: 相手の模様の中に打つ手のうち一番良いものは、最善と比べて勝率${d < 0.005 ? "の差なし(最善が踏み込む手)" : `-${Math.round(d * 100)}%`}。` +
+        (d < 0.05 ? "踏み込んでも損は小さい" : d < 0.12 ? "踏み込むと少し損。形勢が苦しいなら選択肢" : "今は踏み込むと損が大きい"),
+    );
+  } else out.push("踏み込み: KataGo の候補に、相手の模様に入る手は入っていない(今は踏み込む時ではなさそう)");
+  // 最近の戦い: 直近6手のまわり
+  const recent = game.moves.slice(-6).map((m) => m.point).filter((p): p is number => p !== null);
+  if (recent.length) {
+    const nearFight = (p: number | null) => p !== null && recent.some((r) => manhattan(game, p, r) <= 2);
+    const area = areaName(game.size, recent.slice(-3));
+    const weakNear = [...weakGroups(game, own, game.toPlay), ...weakGroups(game, own, opponent(game.toPlay))].filter((g) => g.stones.some((s) => nearFight(s)));
+    const bestNear = nearFight(best.move);
+    const fightBest = ok.find((c) => nearFight(c.move));
+    const awayBest = ok.find((c) => !nearFight(c.move));
+    if (!bestNear && weakNear.length === 0)
+      out.push(`戦いの区切り: ${area}の戦いは一段落(KataGo の最善は別の場所。続けて打つと${fightBest ? lossWord(best.winrate - fightBest.winrate) : "候補外"})`);
+    else
+      out.push(
+        `戦いの区切り: ${area}の戦いはまだ続いている(${bestNear ? "KataGo の最善もこの近く" : "最善は別の場所だが"}${weakNear.length ? `、近くに弱い石: ${weakNear.slice(0, 2).map(groupName).join("、")}` : ""}${awayBest && bestNear ? `。手を抜いて別の場所に打つと${lossWord(best.winrate - awayBest.winrate)}` : ""})`,
+      );
+  }
+  return out;
+}
+
+/** 勝率の差の言い方(1%未満は「差はほとんど無い」) */
+const lossWord = (d: number) => (d < 0.01 ? "勝率の差はほとんど無い(どちらでもよい)" : `勝率-${Math.round(d * 100)}%`);
+
+const manhattan = (game: Game, a: number, b: number) => {
+  const [ax, ay] = game.xy(a);
+  const [bx, by] = game.xy(b);
+  return Math.abs(ax - bx) + Math.abs(ay - by);
+};

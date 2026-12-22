@@ -28,7 +28,8 @@ const TEACH_PROMPT = `${INSTRUCTIONS}
 2. 届いた出来事ごとに:
    - your_turn(森先生の番。いつも生徒の手の直後): 候補手から方針に合う手を選んで、すぐ play_move。comment に、直前の生徒の手への講評(好手はほめ、疑問手・悪手は「どの石が弱くなった」「どの石を攻めたかった」のように具体的に)と自分の手の狙いを2〜3文で。say を別に呼ぶと時間切れになりやすいので、comment にまとめてください。
    - hint_request: どの石を守る・どの石を攻める・どこに深く入る、を具体的に助言する(打つ点そのものは言わない)。
-   - question: 生徒の質問に答える。
+   - question: 生徒の質問・相談。必要なら analyze で変化を読んでから、KataGo の読みを根拠に2〜4文で踏み込んで答える(「なぜ」「相手はどう来る」「どの石が危ない」まで)。会話の続きなら、前のやりとりを踏まえる。
+   - move_question: 生徒が自分の考えた手について「この手どう?」と聞いている(まだ打っていない)。KataGo の評価と、その手の後に相手がどう来るかを、理由つきで答える。もっと良い手の場所は言わず、何を優先したいかを伝える。
    - teacher_move / opponent_move: 局面の把握用。返事はいりません。
    - game_end: 反省会。say を3回くらいに分け、総評・大事だった手(座標つきで2〜3個)・次に試すことを詳しく話す。
 3. 1 に戻る。生徒が「もう一局」を選べば次の game_start が来ます。closed が来たら終わってください。`;
@@ -55,6 +56,18 @@ const BASE_TOOLS = [
       properties: {
         timeout_seconds: { type: "number", description: `待つ秒数(1〜${WAIT_MAX}、既定 ${WAIT_DEFAULT})` },
         after_seq: { type: "number", description: "前回受け取った最後の出来事の番号([12] の 12)。渡すと、それより後を全部渡し直す(通信が切れたときの取りこぼし防止)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "analyze",
+    description:
+      "KataGo で局面を読む(生徒の端末で約3秒)。moves を渡すと、今の局面からその手順を打った後を読む(「生徒がここに打ったら?」「相手がこう来たら?」を確かめる)。黒の勝率・地合いの見込み・候補手と読み筋・弱い石を返す。生徒の質問に答える前に、変化を確かめるのに使う。対局中は、結果の座標や最善手を生徒に言わないこと。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        moves: { type: "array", items: { type: "string" }, maxItems: 8, description: "今の局面から打つ手順(例 [\"D4\", \"E5\"]。パスは \"pass\")。省略すると今の局面" },
       },
       additionalProperties: false,
     },
@@ -183,6 +196,8 @@ async function callTool(name: string, args: Json, hub: TeacherHub) {
       const board = evs.length && hub.situation ? `\n\n--- 今の局面 ---\n${hub.situation}` : "";
       return text(body + host + board);
     }
+    case "analyze":
+      return text(await hub.analyze(args.moves));
     case "get_situation": {
       const turn = hub.turnInfo();
       const t = turn ? `\n\nあなたの番です。候補手: ${turn.candidates.map((c) => `${c.move}(打つ側の勝率${Math.round(c.winrate * 100)}%)`).join(", ")}` : "";
