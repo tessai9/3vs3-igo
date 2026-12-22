@@ -1,7 +1,7 @@
 // 外部AIエージェント(MCP でつないだ Claude Code など)に、盤の席を任せる部分。
 // 教育モードの先生・相手、CPU対戦の空席、友達部屋の空席のどれでも同じ流れで打つ:
 //   KataGo で読む → 最善から勝率8%以内の候補(最大5手)を渡す → エージェントが選ぶ → 時間内に答えが無ければ KataGo の最善
-import { AGENT_MOVE_WAIT_MS, boardText, parseCoord, toCoord, type AgentCandidate, type LinkMsg } from "../shared/agent.js";
+import { AGENT_AFTER_DELIVERY_MS, AGENT_EXTEND_MAX_MS, AGENT_MOVE_WAIT_MS, boardText, parseCoord, toCoord, type AgentCandidate, type LinkMsg } from "../shared/agent.js";
 import { describeMove } from "../shared/coach.js";
 import type { Game } from "../shared/game.js";
 import { search, type Evaluator, type SearchResult } from "../shared/nn.js";
@@ -25,6 +25,8 @@ export interface AgentTurnLog {
   moveNo: number;
   /** agent = エージェントが選んだ、katago = 返事が無く KataGo の最善で代打ち */
   by: "agent" | "katago";
+  /** 代打ちのとき、your_turn がエージェントに届いていたか(届いていなければ通信切れの疑い) */
+  delivered?: boolean;
 }
 
 export class AgentSeats {
@@ -32,13 +34,15 @@ export class AgentSeats {
   /** エージェントに任せている席 */
   seats = new Set<number>();
   /** いまエージェントの返事を待っている手 */
-  thinking: { who: string; since: number; waitMs: number } | null = null;
+  thinking: { who: string; since: number; waitMs: number; delivered: boolean } | null = null;
   /** 最後に頼んだ手の結果 */
   last: AgentTurnLog | null = null;
   /** thinking / last が変わった */
   onStatus: () => void = () => {};
   private req = 0;
   private waits = new Map<number, (m: { move: string; comment?: string } | null) => void>();
+  /** 届いた知らせ(delivered)を受けたら、待ちを延ばす */
+  private onDelivered = new Map<number, () => void>();
 
   /** エージェントがつながっていて、呼びかけに応じているか */
   get active(): boolean {
@@ -52,6 +56,10 @@ export class AgentSeats {
 
   /** 中継からのメッセージのうち、着手の答えを受け取る。受け取ったら true */
   onLinkMsg(m: LinkMsg): boolean {
+    if (m.t === "delivered") {
+      this.onDelivered.get(m.req)?.();
+      return true;
+    }
     if (m.t !== "play") return false;
     const r = this.waits.get(m.req);
     this.waits.delete(m.req);
@@ -71,26 +79,54 @@ export class AgentSeats {
   }
 
   /** 候補手を渡して選んでもらう。waitMs 以内に答えが無い・打てない手なら null */
-  async request(game: Game, text: string, cands: AgentCandidate[], waitMs = AGENT_MOVE_WAIT_MS, teacher = 0, who = ""): Promise<AgentAnswer | null> {
+  /**
+   * 候補手を渡して選んでもらう。waitMs 以内に答えが無い・打てない手なら null。
+   * your_turn がエージェントに届くのが遅れたら(通信切れの再接続など)、届いてから AGENT_AFTER_DELIVERY_MS は待つ。
+   * ただし maxWaitMs を超えては待たない(友達部屋の持ち時間など)
+   */
+  async request(game: Game, text: string, cands: AgentCandidate[], waitMs = AGENT_MOVE_WAIT_MS, teacher = 0, who = "", maxWaitMs = waitMs + AGENT_EXTEND_MAX_MS): Promise<AgentAnswer | null> {
     const link = this.link;
     if (!link || link.state !== "open" || !this.active || !cands.length) return null;
     const req = ++this.req;
     const moveNo = game.moves.length + 1;
-    this.thinking = { who, since: Date.now(), waitMs };
+    const thinking = { who, since: Date.now(), waitMs, delivered: false };
+    this.thinking = thinking;
     this.onStatus();
-    const r = await this.ask(link, req, game, text, cands, waitMs, teacher);
+    const r = await this.ask(link, req, game, text, cands, waitMs, teacher, maxWaitMs);
     this.thinking = null;
-    this.last = { who, moveNo, by: r ? "agent" : "katago" };
+    this.last = { who, moveNo, by: r ? "agent" : "katago", delivered: thinking.delivered };
     this.onStatus();
     return r;
   }
 
-  private async ask(link: AgentLink, req: number, game: Game, text: string, cands: AgentCandidate[], waitMs: number, teacher: number): Promise<AgentAnswer | null> {
+  private async ask(link: AgentLink, req: number, game: Game, text: string, cands: AgentCandidate[], waitMs: number, teacher: number, maxWaitMs: number): Promise<AgentAnswer | null> {
+    const started = Date.now();
     const answer = new Promise<{ move: string; comment?: string } | null>((resolve) => {
       this.waits.set(req, resolve);
-      setTimeout(() => {
-        if (this.waits.delete(req)) resolve(null);
-      }, Math.max(1000, waitMs));
+      let timer: ReturnType<typeof setTimeout>;
+      const arm = (ms: number) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          this.onDelivered.delete(req);
+          if (!this.waits.delete(req)) return;
+          // 待ちきれなかったことを中継に知らせる(遅れて届いた play_move には「期限切れ」と答えてもらう)
+          link.send({ t: "turn_expired", req });
+          resolve(null);
+        }, Math.max(1000, ms));
+      };
+      arm(waitMs);
+      this.onDelivered.set(req, () => {
+        this.onDelivered.delete(req);
+        if (this.thinking) this.thinking.delivered = true;
+        // 届くのが遅れた分だけ延ばす(届いてから最低 AGENT_AFTER_DELIVERY_MS、ただし maxWaitMs まで)
+        const elapsed = Date.now() - started;
+        const until = Math.min(maxWaitMs, Math.max(waitMs, elapsed + AGENT_AFTER_DELIVERY_MS));
+        if (until > waitMs) {
+          if (this.thinking) this.thinking.waitMs = until;
+          arm(until - elapsed);
+          this.onStatus();
+        }
+      });
     });
     link.send({ t: "turn", req, teacher, text: `${text}\n${Math.max(1, Math.floor(waitMs / 1000) - 1)}秒以内に play_move で1つ選んでください。`, candidates: cands });
     const r = await answer;
@@ -104,7 +140,7 @@ export class AgentSeats {
    * 席の手を選んでもらう(KataGo で読むところから)。
    * 返り値 undefined は「エージェントが打たなかった」(呼び出し側の CPU で打つ)
    */
-  async pick(game: Game, ev: Evaluator, role: string, opts: { waitMs?: number; extra?: string; visits?: number; who?: string } = {}): Promise<AgentAnswer | undefined> {
+  async pick(game: Game, ev: Evaluator, role: string, opts: { waitMs?: number; maxWaitMs?: number; extra?: string; visits?: number; who?: string } = {}): Promise<AgentAnswer | undefined> {
     const started = Date.now();
     let a: SearchResult;
     try {
@@ -115,7 +151,8 @@ export class AgentSeats {
     const cands = candidatesOf(game, a);
     const text = `${role}の番です(${game.moves.length + 1}手目)。${opts.extra ?? ""}\nKataGo の候補手(上から読みの多い順、勝率は打つ側から見た値):\n${candidateLines(game, cands)}`;
     const waitMs = (opts.waitMs ?? AGENT_MOVE_WAIT_MS) - (Date.now() - started);
-    const r = await this.request(game, text, cands, waitMs, 0, opts.who ?? "");
+    const maxWaitMs = (opts.maxWaitMs ?? (opts.waitMs ?? AGENT_MOVE_WAIT_MS) + AGENT_EXTEND_MAX_MS) - (Date.now() - started);
+    const r = await this.request(game, text, cands, waitMs, 0, opts.who ?? "", maxWaitMs);
     if (r) return r;
     // 時間切れ: KataGo の最善で打つ
     return { move: a.candidates.length ? a.candidates[0].move : a.move, comment: "" };
@@ -125,6 +162,7 @@ export class AgentSeats {
   cancelAll() {
     for (const r of this.waits.values()) r(null);
     this.waits.clear();
+    this.onDelivered.clear();
     this.thinking = null;
   }
 
@@ -159,7 +197,8 @@ export function agentStatusText(s: AgentStatusInput, now: number): string {
     const limit = Math.max(1, Math.floor(s.thinking.waitMs / 1000));
     return `${head} ・ ${s.thinking.who ? `${s.thinking.who}の手を` : ""}考え中 ${Math.min(sec, limit)}/${limit}秒(過ぎたら KataGo が代打ち)`;
   }
-  if (s.last?.by === "katago") return `${head} ・ ${s.last.moveNo}手目${s.last.who ? `(${s.last.who})` : ""}は返事が無く KataGo が代打ち`;
+  if (s.last?.by === "katago")
+    return `${head} ・ ${s.last.moveNo}手目${s.last.who ? `(${s.last.who})` : ""}は${s.last.delivered === false ? "エージェントに番が届かず(通信切れ)" : "返事が無く"} KataGo が代打ち`;
   return head;
 }
 

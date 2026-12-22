@@ -54,7 +54,15 @@ test("エージェントの様子の1行: 接続中・最終応答・考え中�
   assert.equal(agentStatusText({ ...base, state: "off" }, now), "");
   assert.match(agentStatusText({ ...base, active: false, lastSeenAt: 0 }, now), /参加を待って/);
   assert.equal(agentStatusText(base, now), "🤖 接続中・最終応答 5秒前");
-  assert.match(agentStatusText({ ...base, thinking: { who: "森先生", since: now - 12_000, waitMs: 25_000 } }, now), /森先生の手を考え中 12\/25秒/);
+  assert.match(agentStatusText({ ...base, thinking: { who: "森先生", since: now - 12_000, waitMs: 25_000, delivered: true } }, now), /森先生の手を考え中 12\/25秒/);
   assert.match(agentStatusText({ ...base, last: { who: "白2", moveNo: 14, by: "katago" } }, now), /14手目\(白2\)は返事が無く KataGo が代打ち/);
   assert.equal(agentStatusText({ ...base, last: { who: "白2", moveNo: 14, by: "agent" } }, now), "🤖 接続中・最終応答 5秒前");
+});
+
+test("代打ちの理由: 番が届かなかったときは通信切れと出す", async () => {
+  const { agentStatusText } = await import("../src/client/agent-seats.ts");
+  const now = 1_000_000;
+  const base = { state: "open" as const, active: true, lastSeenAt: now - 5_000, thinking: null };
+  assert.match(agentStatusText({ ...base, last: { who: "森先生", moveNo: 9, by: "katago", delivered: false } }, now), /9手目\(森先生\)はエージェントに番が届かず\(通信切れ\) KataGo が代打ち/);
+  assert.match(agentStatusText({ ...base, last: { who: "森先生", moveNo: 9, by: "katago", delivered: true } }, now), /返事が無く KataGo/);
 });

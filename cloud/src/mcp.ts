@@ -8,8 +8,8 @@ import type { TeacherHub } from "./teacher-hub.js";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /** wait_for_event の既定と上限(秒)。HTTP を長く握りすぎないよう短めにする */
-const WAIT_DEFAULT = 20;
-const WAIT_MAX = 25;
+const WAIT_DEFAULT = 15;
+const WAIT_MAX = 20;
 
 export const INSTRUCTIONS = `3人対3人の囲碁アプリ「go3v3」に、あなたはプレイヤーとして参加します。画面に出る参加コード(例 ABCD-EFGH)を利用者から受け取り、まず join を呼んでください(共通の入口では、どのツールにも code を付けます)。役割は2通りです。
 ・教育モード: 生徒(黒1)と組む先生。あなたが打つのは黒2の森先生だけです(黒3の林先生はアプリが打ちます。say では teacher で話す先生を選べます)。講評・方針・質問への答えを話します。相手チームの席を任されることもあります。
@@ -49,10 +49,13 @@ const BASE_TOOLS = [
   },
   {
     name: "wait_for_event",
-    description: "対局の新しい出来事(game_start / your_turn / move / student_move / opponent_move / teacher_move / hint_request / question / game_end)を待って受け取る。最大25秒待ち、何も無ければ空で返る。最後に今の盤面も付く。",
+    description: `対局の新しい出来事(game_start / your_turn / move / opponent_move / teacher_move / hint_request / question / game_end)を待って受け取る。最大${WAIT_MAX}秒待ち、何も無ければ空で返る。最後に今の盤面も付く。答えていない your_turn は、受け取りそこねても次の呼び出しでまた渡される。`,
     inputSchema: {
       type: "object",
-      properties: { timeout_seconds: { type: "number", description: `待つ秒数(1〜${WAIT_MAX}、既定 ${WAIT_DEFAULT})` } },
+      properties: {
+        timeout_seconds: { type: "number", description: `待つ秒数(1〜${WAIT_MAX}、既定 ${WAIT_DEFAULT})` },
+        after_seq: { type: "number", description: "前回受け取った最後の出来事の番号([12] の 12)。渡すと、それより後を全部渡し直す(通信が切れたときの取りこぼし防止)" },
+      },
       additionalProperties: false,
     },
   },
@@ -170,9 +173,12 @@ async function callTool(name: string, args: Json, hub: TeacherHub) {
     }
     case "wait_for_event": {
       const sec = Math.min(WAIT_MAX, Math.max(1, Number(args.timeout_seconds) || WAIT_DEFAULT));
-      const evs = await hub.wait(sec * 1000);
+      const after = typeof args.after_seq === "number" ? args.after_seq : undefined;
+      const evs = await hub.wait(sec * 1000, after);
       hub.touchAgent();
-      const body = evs.length ? evs.map((e) => `[${e.seq}] ${e.kind}\n${e.text}`).join("\n\n") : "(新しい出来事はありません。もう一度 wait_for_event を呼んでください)";
+      const body =
+        (evs.length ? evs.map((e) => `[${e.seq}] ${e.kind}\n${e.text}`).join("\n\n") : "(新しい出来事はありません。もう一度 wait_for_event を呼んでください)") +
+        `\n\n(最後の出来事の番号: ${hub.lastSeq}。次の wait_for_event に after_seq: ${hub.lastSeq} を付けると、通信が切れても取りこぼしません)`;
       const host = hub.hostConnected ? "" : "\n\n(生徒のブラウザは今つながっていません)";
       const board = evs.length && hub.situation ? `\n\n--- 今の局面 ---\n${hub.situation}` : "";
       return text(body + host + board);
@@ -187,8 +193,8 @@ async function callTool(name: string, args: Json, hub: TeacherHub) {
       return e ? text(e, true) : text("話しました。");
     }
     case "play_move": {
-      const e = hub.play(String(args.move ?? ""), typeof args.comment === "string" ? args.comment : undefined);
-      return e ? text(e, true) : text("打ちました。");
+      const r = hub.play(String(args.move ?? ""), typeof args.comment === "string" ? args.comment : undefined);
+      return text(r.text, !r.ok);
     }
     default:
       return text(`unknown tool: ${name}`, true);
