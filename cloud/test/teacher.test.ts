@@ -65,6 +65,20 @@ test("MCP 呼び出しでエージェントが来たことをブラウザに知�
   h.dispose();
 });
 
+test("参加中の MCP 呼び出しは、3秒に1回まで seen で知らせる", () => {
+  const { h, sent, tick } = hub();
+  h.touchAgent();
+  const n = sent.length;
+  tick(1000);
+  h.touchAgent();
+  assert.equal(sent.length, n);
+  tick(2500);
+  h.touchAgent();
+  assert.deepEqual(sent.at(-1), { t: "seen" });
+  assert.equal(sent.length, n + 1);
+  h.dispose();
+});
+
 test("MCP: initialize・tools/list・tools/call", async () => {
   const { h, sent } = hub();
   const init = (await handleRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "test" } } }, h)) as any;

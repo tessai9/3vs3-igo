@@ -97,5 +97,7 @@ export type HostMsg =
 /** 中継 → ブラウザ */
 export type LinkMsg =
   | { t: "agent"; active: boolean; name?: string }
+  /** エージェントが MCP を呼んだ(最終応答の時刻を画面に出すため。数秒に1回まで) */
+  | { t: "seen" }
   | { t: "say"; teacher: number; text: string }
   | { t: "play"; req: number; move: string; comment?: string };

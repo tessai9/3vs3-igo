@@ -12,6 +12,8 @@ export class AgentLink {
   /** エージェントが MCP で呼びかけてきている間 true */
   agentActive = false;
   agentName = "";
+  /** エージェントから最後に何か届いた時刻(Date.now())。0 はまだ */
+  lastSeenAt = 0;
   error = "";
   onMessage: (m: LinkMsg) => void = () => {};
   onChange: () => void = () => {};
@@ -98,6 +100,8 @@ export class AgentLink {
       } catch {
         return;
       }
+      if (m.t !== "agent" || m.active) this.lastSeenAt = Date.now();
+      if (m.t === "seen") return;
       if (m.t === "agent") {
         this.agentActive = m.active;
         if (m.name) this.agentName = m.name;

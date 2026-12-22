@@ -5,7 +5,7 @@ import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentInfo } from "./age
 
 const TEACHER_INTRO = "スマホの Claude アプリや Meta Muse など、MCP を使えるAIエージェントが森先生・林先生になります。手の強さは KataGo のまま、エージェントが候補手から選び、講評や質問への答えを話します。相手チームの席にも座らせられます(待機中に相手の席の🤖)。費用はエージェント側の契約だけです。";
 import { GRADE_LABEL } from "../shared/coach.js";
-import { TEACHER_NAMES, type CoachMsg, type ReviewEntry } from "./learn.js";
+import { REVIEW_WAIT_MS, TEACHER_NAMES, type CoachMsg, type ReviewBy, type ReviewEntry } from "./learn.js";
 
 export interface CoachPanelProps {
   status: "waiting" | "playing" | "ended";
@@ -13,6 +13,8 @@ export interface CoachPanelProps {
   reviews: ReviewEntry[];
   summary: string;
   reviewing: boolean;
+  /** 反省会をだれが担当したか */
+  reviewBy: ReviewBy;
   autoHint: boolean;
   thinking: boolean;
   aiState: "loading" | "ready" | "none";
@@ -55,7 +57,7 @@ export class CoachPanel extends HTMLElement {
       .map((m) => {
         const me = m.teacher === -2;
         const who = m.teacher < 0 ? "" : `<span class="av t${m.teacher}">${AVATAR[m.teacher]}</span>`;
-        const name = me ? `<b>あなた</b>` : m.teacher < 0 ? "" : `<b>${TEACHER_NAMES[m.teacher]}${m.ai ? `<span class="ai" title="AIエージェント">AI</span>` : ""}</b>`;
+        const name = me ? `<b>あなた</b>` : m.teacher < 0 ? "" : `<b>${TEACHER_NAMES[m.teacher]}${sourceBadge(m, !!d.agent)}</b>`;
         const grade = m.grade ? `<span class="g ${m.grade}">${GRADE_LABEL[m.grade]}</span>` : "";
         const at = m.moveIndex !== undefined ? `<span class="at">${m.moveIndex + 1}手目</span>` : "";
         const body = m.text ? `<p>${esc(m.text)}</p>` : "";
@@ -80,6 +82,7 @@ export class CoachPanel extends HTMLElement {
         .join("");
       review = `<section class="review">
         <h3>反省会 <small>手を選ぶと、その局面と先生ならどこに打ったか(◎)を盤に出します</small></h3>
+        ${reviewByLine(d.reviewBy)}
         ${d.summary ? `<p class="summary"><b>総評</b>${esc(d.summary)}</p>` : d.reviewing ? `<p class="summary sub">先生たちが振り返りを書いています…</p>` : ""}
         ${graph(d.reviews)}
         ${selDetail(d)}
@@ -141,6 +144,22 @@ export class CoachPanel extends HTMLElement {
   }
 }
 
+/** 先生の言葉の出どころ(エージェントをつないでいるときは、いつもの先生の言葉にも印を付けて見分けられるようにする) */
+export function sourceBadge(m: CoachMsg, agentLinked: boolean): string {
+  if (m.ai) return `<span class="src ai" title="AIエージェントの言葉">🤖 AI</span>`;
+  if (m.fallback) return `<span class="src kg" title="エージェントの返事が無かったので、KataGo の最善手で代わりに打ちました">KataGo代打ち</span>`;
+  if (agentLinked && m.text) return `<span class="src rule" title="アプリに入っている決まった言葉の先生">ルール先生</span>`;
+  return "";
+}
+
+/** 反省会をだれが担当したか */
+function reviewByLine(by: ReviewBy): string {
+  if (by === "agent") return `<p class="by done">反省会: 🤖 AIエージェントが担当しました(下のチャットに書いています)</p>`;
+  if (by === "agent-wait") return `<p class="by">反省会: 🤖 AIエージェントの返事を待っています(${REVIEW_WAIT_MS / 1000}秒たっても返事が無ければ、ルール先生が総評します)</p>`;
+  if (by === "rule") return `<p class="by">反省会: ルール先生が担当しました</p>`;
+  return "";
+}
+
 /** 選んだ手の解説 */
 function selDetail(d: CoachPanelProps): string {
   const r = d.reviews.find((e) => e.moveIndex === d.selected);
@@ -180,7 +199,9 @@ li.sys .bubble { background:var(--chip); }
 .av { flex:none; width:28px; height:28px; border-radius:50%; display:grid; place-items:center; color:#fff; font-weight:bold; font-size:13px; }
 .av.t0 { background:#e8463c; } .av.t1 { background:#7a5af5; }
 li.me { flex-direction:row-reverse; } li.me .bubble { background:var(--chip); flex:0 1 auto; }
-.ai { font-size:10px; font-weight:normal; margin-left:4px; padding:0 4px; border-radius:3px; background:#333; color:#fff; }
+.src { font-size:10px; font-weight:normal; margin-left:4px; padding:0 4px; border-radius:3px; background:#333; color:#fff; white-space:nowrap; }
+.src.rule { background:var(--chip); color:var(--sub); } .src.kg { background:#8a6d1f; }
+.by { font-size:12px; margin:0 0 6px; color:var(--sub); } .by.done { color:var(--fg); font-weight:bold; }
 #agent-toggle.on { border-color:var(--accent); }
 .primary { background:var(--accent); color:#fff; border-color:var(--accent); }
 .ask { display:flex; gap:6px; margin-top:8px; } .ask input { flex:1; font:inherit; font-size:13px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }

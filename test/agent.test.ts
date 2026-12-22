@@ -46,3 +46,15 @@ test("エージェントに渡す候補: 最善から8%以内・最大5手、最
   assert.deepEqual(out.map((x) => x.move), ["E5", "C7", "C3", "D6", "F4"]);
   assert.equal(out[0].winrate, 0.6);
 });
+
+test("エージェントの様子の1行: 接続中・最終応答・考え中・KataGo代打ち", async () => {
+  const { agentStatusText } = await import("../src/client/agent-seats.ts");
+  const now = 1_000_000;
+  const base = { state: "open" as const, active: true, lastSeenAt: now - 5_000, thinking: null, last: null };
+  assert.equal(agentStatusText({ ...base, state: "off" }, now), "");
+  assert.match(agentStatusText({ ...base, active: false, lastSeenAt: 0 }, now), /参加を待って/);
+  assert.equal(agentStatusText(base, now), "🤖 接続中・最終応答 5秒前");
+  assert.match(agentStatusText({ ...base, thinking: { who: "森先生", since: now - 12_000, waitMs: 25_000 } }, now), /森先生の手を考え中 12\/25秒/);
+  assert.match(agentStatusText({ ...base, last: { who: "白2", moveNo: 14, by: "katago" } }, now), /14手目\(白2\)は返事が無く KataGo が代打ち/);
+  assert.equal(agentStatusText({ ...base, last: { who: "白2", moveNo: 14, by: "agent" } }, now), "🤖 接続中・最終応答 5秒前");
+});
