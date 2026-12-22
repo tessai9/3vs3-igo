@@ -95,6 +95,8 @@ export class AgentProxy {
       const ev = await loadEvaluator(AI_LEVELS.b10.model!);
       const r = await this.agent.pick(game, ev, `${seatTag(v, this.seat)}(あなたの席。味方: ${team})`, {
         waitMs,
+        // 届くのが遅れても、持ち時間の5秒前を超えては待たない
+        maxWaitMs: left - 5000,
         extra: pins ? `味方のピン: ${pins}。` : "",
         who: seatTag(v, this.seat),
       });

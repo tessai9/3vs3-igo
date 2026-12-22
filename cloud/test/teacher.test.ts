@@ -26,22 +26,61 @@ test("出来事は wait で1回だけ渡り、来るまで待つ", async () => {
   h.dispose();
 });
 
-test("play_move は候補手だけ受け付け、1回でおしまい", () => {
+test("play_move は候補手だけ受け付け、送り直しには「受付済み」と答える", () => {
   const { h, sent } = hub();
-  assert.match(h.play("D4")!, /あなたの番ではありません/);
+  assert.match(h.play("D4").text, /あなたの番ではありません/);
   h.fromHost({ t: "turn", req: 7, teacher: 1, text: "番です", candidates: [{ move: "E5", winrate: 0.6 }, { move: "C3", winrate: 0.55 }] });
-  assert.match(h.play("A1")!, /E5, C3/);
-  assert.equal(h.play("c3", "右下を固めます"), null);
+  assert.match(h.play("A1").text, /E5, C3/);
+  assert.equal(h.play("c3", "右下を固めます").ok, true);
   assert.deepEqual(sent.at(-1), { t: "play", req: 7, move: "C3", comment: "右下を固めます" });
-  assert.match(h.play("E5")!, /あなたの番ではありません/);
+  const n = sent.length;
+  // 返事を受け取りそこねて同じ手を送り直しても、二重には打たない
+  const again = h.play("C3");
+  assert.equal(again.ok, true);
+  assert.match(again.text, /受付済み/);
+  assert.equal(sent.length, n);
+  assert.match(h.play("E5").text, /もう C3 で受け付けました/);
   h.dispose();
 });
 
-test("時間切れの先生の番には打てない", () => {
-  const { h, tick } = hub();
+test("ブラウザが待ちきれず KataGo で打ったら、遅れた play_move には「期限切れ」と答える", () => {
+  const { h, sent, tick } = hub();
   h.fromHost({ t: "turn", req: 1, teacher: 0, text: "", candidates: [{ move: "E5", winrate: 0.6 }] });
-  tick(31_000);
-  assert.match(h.play("E5")!, /あなたの番ではありません/);
+  h.fromHost({ t: "turn_expired", req: 1 });
+  const n = sent.length;
+  assert.match(h.play("E5").text, /期限切れ/);
+  assert.equal(sent.length, n);
+  // 知らせが無くても、上限を過ぎたら期限切れ
+  h.fromHost({ t: "turn", req: 2, teacher: 0, text: "", candidates: [{ move: "E5", winrate: 0.6 }] });
+  tick(51_000);
+  assert.match(h.play("E5").text, /期限切れ/);
+  h.dispose();
+});
+
+test("答えていない your_turn は、受け取りそこねても次の wait で渡し直し、初めて渡したらブラウザに知らせる", async () => {
+  const { h, sent, tick } = hub();
+  h.fromHost({ t: "event", kind: "game_start", text: "開始" });
+  h.fromHost({ t: "turn", req: 3, teacher: 0, text: "番です", candidates: [{ move: "E5", winrate: 0.6 }] });
+  const a = await h.wait(1000);
+  assert.deepEqual(a.map((e) => e.kind), ["game_start", "your_turn"]);
+  assert.deepEqual(sent.at(-1), { t: "delivered", req: 3 });
+  // 返事が切れて届かなかった: 次の wait で(3秒たっていれば待たずに)また渡す
+  tick(3_500);
+  const b = await h.wait(20_000);
+  assert.deepEqual(b.map((e) => e.kind), ["your_turn"]);
+  assert.equal(sent.filter((m) => m.t === "delivered").length, 1);
+  // 渡したばかりなら、長く待たず3秒のところで渡し直す
+  const t0 = Date.now();
+  tick(-3_500);
+  const d = await h.wait(20_000);
+  tick(3_500);
+  assert.deepEqual(d.map((e) => e.kind), []);
+  assert.ok(Date.now() - t0 < 4_000);
+  // after_seq を渡せば、それより後を全部渡し直す
+  const c = await h.wait(10, 0);
+  assert.deepEqual(c.map((e) => e.kind), ["game_start", "your_turn"]);
+  assert.equal(h.play("E5").ok, true);
+  assert.deepEqual(await h.wait(10), []);
   h.dispose();
 });
 

@@ -7,6 +7,10 @@ import type { Game } from "./game.js";
 
 /** 先生の番で、エージェントの返事を待つ上限。これを過ぎたら KataGo の最善手で打つ */
 export const AGENT_MOVE_WAIT_MS = 25_000;
+/** your_turn がエージェントに届いてから、最低これだけは待つ(通信が切れて届くのが遅れた分を取り戻す) */
+export const AGENT_AFTER_DELIVERY_MS = 20_000;
+/** 届くのが遅れたときに延ばせる上限(最初の待ち AGENT_MOVE_WAIT_MS に足す分) */
+export const AGENT_EXTEND_MAX_MS = 20_000;
 /** 最後の MCP 呼び出しからこの時間を過ぎたら、エージェントはいないものとみなす */
 export const AGENT_IDLE_MS = 90_000;
 /** エージェントの1発言の最大文字数 */
@@ -92,7 +96,9 @@ export type HostMsg =
   /** 先生の番。req で答えを対応づける */
   | { t: "turn"; req: number; teacher: number; text: string; candidates: AgentCandidate[] }
   /** 今の局面(エージェントが get_situation で読む) */
-  | { t: "situation"; text: string };
+  | { t: "situation"; text: string }
+  /** 待ちきれず KataGo で打った(この番への play_move は「期限切れ」と答える) */
+  | { t: "turn_expired"; req: number };
 
 /** 中継 → ブラウザ */
 export type LinkMsg =
@@ -100,4 +106,6 @@ export type LinkMsg =
   /** エージェントが MCP を呼んだ(最終応答の時刻を画面に出すため。数秒に1回まで) */
   | { t: "seen" }
   | { t: "say"; teacher: number; text: string }
-  | { t: "play"; req: number; move: string; comment?: string };
+  | { t: "play"; req: number; move: string; comment?: string }
+  /** your_turn がエージェントに初めて渡った(ブラウザはここから期限を数え直せる) */
+  | { t: "delivered"; req: number };
