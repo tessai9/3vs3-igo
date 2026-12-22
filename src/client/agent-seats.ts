@@ -17,10 +17,26 @@ export interface AgentAnswer {
   comment: string;
 }
 
+/** エージェントに頼んだ一手の結果(画面の「KataGo代打ち」表示用) */
+export interface AgentTurnLog {
+  /** 誰の手か(森先生・白2 など) */
+  who: string;
+  /** 何手目(1始まり) */
+  moveNo: number;
+  /** agent = エージェントが選んだ、katago = 返事が無く KataGo の最善で代打ち */
+  by: "agent" | "katago";
+}
+
 export class AgentSeats {
   link: AgentLink | null = null;
   /** エージェントに任せている席 */
   seats = new Set<number>();
+  /** いまエージェントの返事を待っている手 */
+  thinking: { who: string; since: number; waitMs: number } | null = null;
+  /** 最後に頼んだ手の結果 */
+  last: AgentTurnLog | null = null;
+  /** thinking / last が変わった */
+  onStatus: () => void = () => {};
   private req = 0;
   private waits = new Map<number, (m: { move: string; comment?: string } | null) => void>();
 
@@ -55,10 +71,21 @@ export class AgentSeats {
   }
 
   /** 候補手を渡して選んでもらう。waitMs 以内に答えが無い・打てない手なら null */
-  async request(game: Game, text: string, cands: AgentCandidate[], waitMs = AGENT_MOVE_WAIT_MS, teacher = 0): Promise<AgentAnswer | null> {
+  async request(game: Game, text: string, cands: AgentCandidate[], waitMs = AGENT_MOVE_WAIT_MS, teacher = 0, who = ""): Promise<AgentAnswer | null> {
     const link = this.link;
     if (!link || link.state !== "open" || !this.active || !cands.length) return null;
     const req = ++this.req;
+    const moveNo = game.moves.length + 1;
+    this.thinking = { who, since: Date.now(), waitMs };
+    this.onStatus();
+    const r = await this.ask(link, req, game, text, cands, waitMs, teacher);
+    this.thinking = null;
+    this.last = { who, moveNo, by: r ? "agent" : "katago" };
+    this.onStatus();
+    return r;
+  }
+
+  private async ask(link: AgentLink, req: number, game: Game, text: string, cands: AgentCandidate[], waitMs: number, teacher: number): Promise<AgentAnswer | null> {
     const answer = new Promise<{ move: string; comment?: string } | null>((resolve) => {
       this.waits.set(req, resolve);
       setTimeout(() => {
@@ -77,7 +104,7 @@ export class AgentSeats {
    * 席の手を選んでもらう(KataGo で読むところから)。
    * 返り値 undefined は「エージェントが打たなかった」(呼び出し側の CPU で打つ)
    */
-  async pick(game: Game, ev: Evaluator, role: string, opts: { waitMs?: number; extra?: string; visits?: number } = {}): Promise<AgentAnswer | undefined> {
+  async pick(game: Game, ev: Evaluator, role: string, opts: { waitMs?: number; extra?: string; visits?: number; who?: string } = {}): Promise<AgentAnswer | undefined> {
     const started = Date.now();
     let a: SearchResult;
     try {
@@ -88,7 +115,7 @@ export class AgentSeats {
     const cands = candidatesOf(game, a);
     const text = `${role}の番です(${game.moves.length + 1}手目)。${opts.extra ?? ""}\nKataGo の候補手(上から読みの多い順、勝率は打つ側から見た値):\n${candidateLines(game, cands)}`;
     const waitMs = (opts.waitMs ?? AGENT_MOVE_WAIT_MS) - (Date.now() - started);
-    const r = await this.request(game, text, cands, waitMs);
+    const r = await this.request(game, text, cands, waitMs, 0, opts.who ?? "");
     if (r) return r;
     // 時間切れ: KataGo の最善で打つ
     return { move: a.candidates.length ? a.candidates[0].move : a.move, comment: "" };
@@ -98,7 +125,42 @@ export class AgentSeats {
   cancelAll() {
     for (const r of this.waits.values()) r(null);
     this.waits.clear();
+    this.thinking = null;
   }
+
+  /** 画面に出す、エージェントの今の様子(つないでいなければ空) */
+  statusText(now = Date.now()): string {
+    const l = this.link;
+    return l ? agentStatusText({ state: l.state, active: l.agentActive, lastSeenAt: l.lastSeenAt, thinking: this.thinking, last: this.last }, now) : "";
+  }
+}
+
+export interface AgentStatusInput {
+  state: "off" | "connecting" | "open" | "error";
+  active: boolean;
+  lastSeenAt: number;
+  thinking: AgentSeats["thinking"];
+  last: AgentTurnLog | null;
+}
+
+/** 「🤖 接続中・最終応答 5秒前」のような1行 */
+export function agentStatusText(s: AgentStatusInput, now: number): string {
+  if (s.state === "off") return "";
+  if (s.state === "error") return "🤖 中継につながりません";
+  if (s.state === "connecting") return "🤖 中継につないでいます…";
+  if (!s.active) return s.lastSeenAt ? "🤖 エージェントは離れています(返事が90秒以上ありません)" : "🤖 エージェントの参加を待っています";
+  const ago = (t: number) => {
+    const sec = Math.max(0, Math.floor((now - t) / 1000));
+    return sec < 60 ? `${sec}秒前` : `${Math.floor(sec / 60)}分前`;
+  };
+  const head = `🤖 接続中・最終応答 ${s.lastSeenAt ? ago(s.lastSeenAt) : "—"}`;
+  if (s.thinking) {
+    const sec = Math.floor((now - s.thinking.since) / 1000);
+    const limit = Math.max(1, Math.floor(s.thinking.waitMs / 1000));
+    return `${head} ・ ${s.thinking.who ? `${s.thinking.who}の手を` : ""}考え中 ${Math.min(sec, limit)}/${limit}秒(過ぎたら KataGo が代打ち)`;
+  }
+  if (s.last?.by === "katago") return `${head} ・ ${s.last.moveNo}手目${s.last.who ? `(${s.last.who})` : ""}は返事が無く KataGo が代打ち`;
+  return head;
 }
 
 /** KataGo の読みから、エージェントに渡す候補手(最善から勝率8%以内、最大5手)。勝率は打つ側から見た値 */

@@ -96,6 +96,7 @@ export class AgentProxy {
       const r = await this.agent.pick(game, ev, `${seatTag(v, this.seat)}(あなたの席。味方: ${team})`, {
         waitMs,
         extra: pins ? `味方のピン: ${pins}。` : "",
+        who: seatTag(v, this.seat),
       });
       if (r) point = r.move;
     } catch {}

@@ -11,7 +11,7 @@ import { Room } from "../shared/room.js";
 import { IS_NATIVE, WS_ORIGIN, inviteUrl } from "./config.js";
 import { AI_LEVELS, NnCpu, type AiLevel, type AiStatus } from "./nn-cpu.js";
 import "./coach-panel.js";
-import type { CoachEvent, CoachPanel } from "./coach-panel.js";
+import { sourceBadge, type CoachEvent, type CoachPanel } from "./coach-panel.js";
 import { LearnSession, OPP_LEVELS, TEACHER_NAMES, type OppLevel } from "./learn.js";
 import { GRADE_LABEL } from "../shared/coach.js";
 import { AgentLink } from "./agent-link.js";
@@ -107,6 +107,7 @@ export class GoApp extends HTMLElement {
         <team-panel id="black"></team-panel>
         <div class="center">
           <go-board id="board"></go-board>
+          <div id="agentstat" hidden></div>
           <div id="latest" hidden></div>
           <div id="controls"></div>
           <div id="agentbox" hidden></div>
@@ -140,6 +141,9 @@ export class GoApp extends HTMLElement {
     lobby.addEventListener("enter", (e) => this.enter((e as CustomEvent<OnlineConn>).detail));
     void this.boot();
     setInterval(() => this.tickTimer(), 200);
+    // エージェントの「最終応答◯秒前」「考え中◯秒」を数え直す(この1行だけ書き換える)
+    setInterval(() => this.renderAgentStat(), 1000);
+    this.agent.onStatus = () => this.renderAgentStat();
     // アプリが前面に戻った・電波が戻ったら、待たずにつなぎ直す
     const wake = () => {
       if (document.visibilityState !== "visible" || !this.conn || this.ws) return;
@@ -347,7 +351,7 @@ export class GoApp extends HTMLElement {
     if (this.agent.plays(seat)) {
       try {
         const model = AI_LEVELS[ai.level].model ?? AI_LEVELS.b6.model!;
-        const r = await this.agent.pick(g, await loadEvaluator(model), this.roleText(seat));
+        const r = await this.agent.pick(g, await loadEvaluator(model), this.roleText(seat), { who: this.room ? seatTag(this.room, seat) : "" });
         if (r) return r.move;
       } catch {}
     }
@@ -473,8 +477,18 @@ export class GoApp extends HTMLElement {
     el.hidden = !g && !t;
     if (el.hidden) return;
     const grade = g ? `<span class="g ${g.grade}">${GRADE_LABEL[g.grade!]}</span><span class="at">${g.moveIndex! + 1}手目</span>` : "";
-    const text = t ? `<span class="tx"><b class="t${t.teacher}">${TEACHER_NAMES[t.teacher]}${t.ai ? " AI" : ""}</b> ${esc(t.text)}</span>` : "";
+    const text = t ? `<span class="tx"><b class="t${t.teacher}">${TEACHER_NAMES[t.teacher]}${sourceBadge(t, !!this.agent.link)}</b> ${esc(t.text)}</span>` : "";
     el.innerHTML = grade + text;
+  }
+
+  /** エージェントの今の様子(接続中・最終応答・考え中・KataGo代打ち)を盤のすぐ下に1行で出す */
+  private renderAgentStat() {
+    const el = this.root.querySelector("#agentstat") as HTMLElement | null;
+    if (!el) return;
+    const text = this.room ? this.agent.statusText() : "";
+    el.hidden = !text;
+    if (el.textContent !== text) el.textContent = text;
+    el.classList.toggle("warn", /代打ち|離れて|つながりません/.test(text) && !text.includes("過ぎたら"));
   }
 
   private renderAgentBox() {
@@ -720,6 +734,7 @@ export class GoApp extends HTMLElement {
     (this.$("#black") as TeamPanel).data = { room: r, color: 1, locked, agent };
     (this.$("#white") as TeamPanel).data = { room: r, color: 2, locked, agent };
     this.renderAgentBox();
+    this.renderAgentStat();
     const myColor = r.you.seat === null ? null : r.seats[r.you.seat].color;
     const review = learn && this.reviewSel !== null ? learn.reviews.find((e) => e.moveIndex === this.reviewSel) : undefined;
     if (learn && review) {
@@ -756,6 +771,7 @@ export class GoApp extends HTMLElement {
         reviews: learn.reviews,
         summary: learn.summary,
         reviewing: learn.reviewing,
+        reviewBy: learn.reviewBy,
         autoHint: learn.autoHint,
         thinking: learn.thinking,
         aiState: learn.aiState,
@@ -882,6 +898,10 @@ button.danger { color:var(--danger); }
 .sub { color:var(--sub); }
 button.small { padding:4px 10px; font-size:12px; }
 #agent-btn.live { border-color:var(--accent); color:var(--accent); }
+#agentstat { width:100%; max-width:640px; box-sizing:border-box; font-size:12px; color:var(--sub); padding:2px 10px; }
+#agentstat.warn { color:#8a6d1f; font-weight:bold; }
+#latest .src { font-size:10px; font-weight:normal; margin-left:4px; padding:0 4px; border-radius:3px; background:#333; color:#fff; }
+#latest .src.rule { background:var(--chip); color:var(--sub); } #latest .src.kg { background:#8a6d1f; }
 #latest { width:100%; max-width:640px; box-sizing:border-box; background:var(--accent-bg); border-radius:10px; padding:6px 10px;
   font-size:13px; display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; min-height:34px; }
 #latest b { font-size:12px; margin-right:4px; } #latest b.t0 { color:#e8463c; } #latest b.t1 { color:#7a5af5; }

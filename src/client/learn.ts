@@ -10,6 +10,12 @@ import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
 import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
 import { AgentSeats, candidateLines, candidatesOf } from "./agent-seats.js";
 
+/** 終局後、エージェントの反省会を待つ時間。過ぎたらいつもの先生が総評する */
+export const REVIEW_WAIT_MS = 60_000;
+
+/** 反省会の担当: agent-wait = エージェントの返事待ち、agent = エージェント担当済み、rule = いつもの先生 */
+export type ReviewBy = "" | "agent-wait" | "agent" | "rule";
+
 export type OppLevel = "easy" | "normal" | "strong";
 export const OPP_LEVELS: Record<OppLevel, string> = {
   easy: "やさしい",
@@ -31,6 +37,8 @@ export interface CoachMsg {
   teacher: number;
   /** 外部AIエージェントの発言 */
   ai?: boolean;
+  /** エージェントの返事が無く、KataGo の最善で代わりに打った手の説明 */
+  fallback?: boolean;
   text: string;
   grade?: Grade;
   /** 何手目について(振り返りで盤を出すため) */
@@ -71,13 +79,17 @@ export class LearnSession {
   reviewing = false;
   /** 反省会の総評 */
   summary = "";
+  /** 反省会をだれが担当したか */
+  reviewBy: ReviewBy = "";
   onUpdate: () => void = () => {};
 
   private nextId = 1;
   private cache = new Map<string, Promise<Analysis | null>>();
   private teacherEval: Evaluator | null = null;
   /** 先生が打つときの説明。実際に石が置かれたときに出す */
-  private pendingTeacherMsg = new Map<number, { teacher: number; text: string; ai?: boolean }>();
+  private pendingTeacherMsg = new Map<number, { teacher: number; text: string; ai?: boolean; fallback?: boolean }>();
+  private reviewTimer: ReturnType<typeof setTimeout> | null = null;
+  private reviewTargets: ReviewEntry[] = [];
   private hintedAt = new Set<number>();
   private hintShownAt = -1;
   private gameNo = 0;
@@ -141,7 +153,9 @@ export class LearnSession {
     this.messages = [];
     this.reviews = [];
     this.summary = "";
+    this.reviewBy = "";
     this.reviewing = false;
+    this.clearReviewTimer();
     this.cache.clear();
     this.pendingTeacherMsg.clear();
     this.hintedAt.clear();
@@ -170,9 +184,19 @@ export class LearnSession {
     if (m.t === "say") {
       const playing = this.room.snapshot().status === "playing";
       this.say(m.teacher === 1 ? 1 : 0, playing ? stripCoords(m.text) : m.text, { ai: true });
+      // 終局後にエージェントが話したら、反省会はエージェントが担当したことにする
+      if (this.reviewBy === "agent-wait") {
+        this.reviewBy = "agent";
+        this.clearReviewTimer();
+        this.onUpdate();
+      }
     } else if (m.t === "agent" && m.active !== this.agentWasActive) {
       this.agentWasActive = m.active;
       this.say(-1, m.active ? `AIエージェント${m.name ? `(${m.name})` : ""}が先生として参加しました。` : "AIエージェントの先生が離れました。いつもの先生に戻ります。");
+      if (!m.active && this.reviewBy === "agent-wait") {
+        this.clearReviewTimer();
+        this.ruleReview();
+      }
     }
   }
 
@@ -298,6 +322,7 @@ export class LearnSession {
         const ev = await loadEvaluator((this.oppLevel === "strong" ? AI_LEVELS.b10 : AI_LEVELS.b6).model!);
         const r = await this.agent.pick(game, ev, `相手チームの白${seat - 2}(あなたが相手役として打ちます。生徒たち黒チームの対戦相手)`, {
           visits: this.oppLevel === "easy" ? 8 : this.oppLevel === "normal" ? 32 : 80,
+          who: `白${seat - 2}`,
         });
         if (r) return r.move;
       } catch {}
@@ -344,14 +369,17 @@ export class LearnSession {
     } else {
       text = planTalk(LearnSession.areaOf(game, a), intentOf(describeMove(game, best)), a.winrate);
     }
+    let fallback = false;
     if (this.agentActive) {
       const picked = await this.askAgentMove(game, teacher, a, studentPin?.point ?? null);
       if (picked) {
         this.pendingTeacherMsg.set(game.moves.length, { teacher, text: picked.comment, ai: true });
         return picked.move;
       }
+      // 返事が無かった: KataGo の最善(か生徒のピン)で代わりに打ち、いつもの先生の説明を付ける
+      fallback = true;
     }
-    this.pendingTeacherMsg.set(game.moves.length, { teacher, text });
+    this.pendingTeacherMsg.set(game.moves.length, { teacher, text, fallback });
     return move;
   }
 
@@ -361,7 +389,7 @@ export class LearnSession {
     const pinCoord = pin !== null ? toCoord(game.size, pin) : "";
     const pinText = pin !== null ? `\n生徒がピンで ${pinCoord} を提案しています${cands.some((c) => c.move === pinCoord) ? "(候補に入っています)" : "(候補外なので打てません。理由をやさしく伝えてください)"}。` : "";
     const text = `${TEACHER_NAMES[teacher]}(黒${teacher + 2})の番です(${game.moves.length + 1}手目)。あなたが先生として打ちます。KataGo の候補手(上から読みの多い順、勝率は黒から見た値):\n${candidateLines(game, cands)}${pinText}`;
-    const r = await this.agent.request(game, text, cands, undefined, teacher);
+    const r = await this.agent.request(game, text, cands, undefined, teacher, TEACHER_NAMES[teacher]);
     return r ? { move: r.move, comment: stripCoords(r.comment) } : null;
   }
 
@@ -378,7 +406,7 @@ export class LearnSession {
     if (TEACHER_SEATS.includes(seat)) {
       const m = this.pendingTeacherMsg.get(idx);
       this.pendingTeacherMsg.delete(idx);
-      if (m?.text) this.say(m.teacher, m.text, { moveIndex: idx, ai: m.ai });
+      if (m?.text) this.say(m.teacher, m.text, { moveIndex: idx, ai: m.ai, fallback: m.fallback });
       return;
     }
     if (seat !== STUDENT_SEAT) return;
@@ -491,6 +519,7 @@ export class LearnSession {
     }
     this.reviewing = false;
     this.summary = summarize(this.reviews, total);
+    this.reviewTargets = targets;
     if (this.agentActive) {
       const size = this.room.snapshot().size;
       const res = this.room.snapshot().result;
@@ -502,11 +531,32 @@ export class LearnSession {
           `生徒の手で損が大きかったもの:\n${ms.join("\n") || "(大きな悪手はありませんでした)"}\n生徒の手は全部で${this.reviews.length}手。`,
       );
       this.sendSituation();
+      // エージェントの反省会を待つ。しばらく何も言わなければ、いつもの先生が総評する
+      this.reviewBy = "agent-wait";
+      this.clearReviewTimer();
+      this.reviewTimer = setTimeout(() => {
+        this.reviewTimer = null;
+        if (gameNo !== this.gameNo || this.reviewBy !== "agent-wait") return;
+        this.say(-1, "AIエージェントから反省会の返事が無いので、いつもの先生が総評します。");
+        this.ruleReview();
+      }, REVIEW_WAIT_MS);
+      this.onUpdate();
       return;
     }
+    this.ruleReview();
+  }
+
+  /** いつもの先生(ルールで書く)の総評 */
+  private ruleReview() {
+    this.reviewBy = "rule";
     this.say(1, `総評: ${this.summary}`);
-    const worst = targets.filter((r) => r.grade === "dubious" || r.grade === "bad")[0];
+    const worst = this.reviewTargets.filter((r) => r.grade === "dubious" || r.grade === "bad")[0];
     if (worst) this.say(0, `いちばん惜しかったのは${worst.moveIndex + 1}手目です。${worst.detail ?? ""}`, { moveIndex: worst.moveIndex, grade: worst.grade });
+  }
+
+  private clearReviewTimer() {
+    if (this.reviewTimer) clearTimeout(this.reviewTimer);
+    this.reviewTimer = null;
   }
 
   private mistakeInput(r: ReviewEntry, reply: MistakeInput["reply"], ap: Analysis | null, ab: Analysis | null): MistakeInput {

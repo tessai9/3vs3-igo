@@ -20,6 +20,8 @@ interface PendingTurn {
 const MAX_EVENTS = 200;
 /** 1回の wait_for_event で渡す最大数(遅れて繋いだときに古いものまで渡さない) */
 const MAX_DELIVER = 24;
+/** 「最終応答」の知らせを送る最短の間隔 */
+const SEEN_EVERY_MS = 3_000;
 /** 先生の番の受付時間(ブラウザ側の待ちより少し長め。過ぎた答えは捨てる) */
 const TURN_TTL_MS = 30_000;
 
@@ -31,6 +33,7 @@ export class TeacherHub {
   private waiters = new Set<() => void>();
   private pendingTurn: PendingTurn | null = null;
   private lastAgentAt = 0;
+  private lastSeenSent = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   situation = "";
   hostConnected = false;
@@ -83,7 +86,12 @@ export class TeacherHub {
     if (name) this.agentName = name.slice(0, 40);
     if (!this.agentActive) {
       this.agentActive = true;
+      this.lastSeenSent = this.lastAgentAt;
       this.toHost({ t: "agent", active: true, name: this.agentName || undefined });
+    } else if (this.lastAgentAt - this.lastSeenSent >= SEEN_EVERY_MS) {
+      // 「最終応答◯秒前」の表示用。呼ぶたびに送ると多いので間引く
+      this.lastSeenSent = this.lastAgentAt;
+      this.toHost({ t: "seen" });
     }
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => this.checkIdle(), AGENT_IDLE_MS + 1000);
