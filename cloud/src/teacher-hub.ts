@@ -32,6 +32,8 @@ interface AnsweredTurn {
 const MAX_EVENTS = 200;
 /** 1回の wait_for_event で渡す最大数(遅れて繋いだときに古いものまで渡さない) */
 const MAX_DELIVER = 24;
+/** 同じ先生の同じ発言は、この時間内なら送り直しとみなして1回だけ出す */
+const SAY_DEDUP_MS = 120_000;
 /** 「最終応答」の知らせを送る最短の間隔 */
 const SEEN_EVERY_MS = 3_000;
 /**
@@ -50,6 +52,8 @@ export class TeacherHub {
   private waiters = new Set<() => void>();
   private pendingTurn: PendingTurn | null = null;
   private answered: AnsweredTurn | null = null;
+  /** 最近の発言(返事が届かず送り直された say を二重に出さないため) */
+  private recentSays: { key: string; at: number }[] = [];
   private lastAgentAt = 0;
   private lastSeenSent = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -174,13 +178,23 @@ export class TeacherHub {
     return this.events.filter((e) => e.seq > this.cursor);
   }
 
-  /** 先生として話す。うまくいかなければ理由を返す */
-  say(teacher: number, text: string): string | null {
+  /**
+   * 先生として話す。うまくいかなければ理由を返す。
+   * 返事が届かず同じ発言を送り直したときは、画面に二重に出さず "duplicate" を返す
+   */
+  say(teacher: number, text: string): string | null | "duplicate" {
     if (!this.hostConnected) return "生徒のブラウザがつながっていません。";
     const t = String(text ?? "").trim();
     if (!t) return "text が空です。";
     if (t.length > AGENT_SAY_MAX) return `長すぎます(${AGENT_SAY_MAX}文字まで)。短く分けてください。`;
-    this.toHost({ t: "say", teacher: teacher === 1 ? 1 : 0, text: t });
+    const who = teacher === 1 ? 1 : 0;
+    const now = this.now();
+    const key = `${who}:${t}`;
+    this.recentSays = this.recentSays.filter((x) => now - x.at < SAY_DEDUP_MS);
+    if (this.recentSays.some((x) => x.key === key)) return "duplicate";
+    this.recentSays.push({ key, at: now });
+    if (this.recentSays.length > 20) this.recentSays.shift();
+    this.toHost({ t: "say", teacher: who, text: t });
     return null;
   }
 

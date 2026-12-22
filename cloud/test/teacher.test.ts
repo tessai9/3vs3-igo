@@ -84,6 +84,19 @@ test("答えていない your_turn は、受け取りそこねても次の wait 
   h.dispose();
 });
 
+test("say を送り直しても、画面には1回だけ出す", () => {
+  const { h, sent, tick } = hub();
+  assert.equal(h.say(0, "いい手です"), null);
+  const n = sent.length;
+  assert.equal(h.say(0, "いい手です"), "duplicate");
+  assert.equal(sent.length, n);
+  // 別の先生・別の言葉は出す。時間がたてば同じ言葉もまた出せる
+  assert.equal(h.say(1, "いい手です"), null);
+  tick(121_000);
+  assert.equal(h.say(0, "いい手です"), null);
+  h.dispose();
+});
+
 test("say は長さを確かめ、ブラウザが無ければ断る", () => {
   const { h, sent } = hub();
   assert.equal(h.say(1, "いい手です"), null);

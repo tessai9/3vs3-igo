@@ -190,6 +190,7 @@ async function callTool(name: string, args: Json, hub: TeacherHub) {
     }
     case "say": {
       const e = hub.say(args.teacher === "林先生" ? 1 : 0, String(args.text ?? ""));
+      if (e === "duplicate") return text("受付済みです(同じ発言はもう画面に出ています。送り直しは二重には出しません)。");
       return e ? text(e, true) : text("話しました。");
     }
     case "play_move": {
