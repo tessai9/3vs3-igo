@@ -1,5 +1,5 @@
 // 1つの対局部屋。通信手段には依存せず、send 関数を受け取るだけにしてある。
-import { BLACK, WHITE, Game, type Color } from "./game.js";
+import { BLACK, WHITE, Game, type Cell, type Color } from "./game.js";
 import { cpuMove } from "./cpu.js";
 import { cleanName } from "./names.js";
 import { MOVE_SECONDS, TEAM_SIZE, type ClientMsg, type Pin, type RoomView, type ServerMsg } from "./protocol.js";
@@ -247,6 +247,24 @@ export class Room {
     this.clearPinsAfterMove(seat);
     this.addLog(`${this.seatName(seat)}(${colorName(seatColor(seat))})が${timeout ? "時間切れで" : ""}パス`);
     if (this.game.ended) this.finish("pass");
+  }
+
+  /**
+   * KataGo の所有の見込み(死活の判定込み)で数えて終局する。教育モードで、とことんヨセずに終わるため。
+   * ownership は各点の持ち主(0 はどちらでもない)
+   */
+  finishByOwnership(ownership: Cell[], note: string) {
+    if (this.status !== "playing") return;
+    const black = ownership.filter((c) => c === BLACK).length;
+    const white = ownership.filter((c) => c === WHITE).length;
+    const komi = this.game.komi;
+    this.game.ended = true;
+    this.status = "ended";
+    this.result = { black, white, komi, winner: black > white + komi ? BLACK : WHITE, ownership, reason: "pass" };
+    this.addLog(`終局(${note}): 黒${black} / 白${white}+${komi} で${colorName(this.result.winner)}チームの勝ち`);
+    this.stopTimers();
+    this.deadline = null;
+    this.afterChange();
   }
 
   private finish(reason: "pass" | "resign", winner?: Color) {

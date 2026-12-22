@@ -628,9 +628,10 @@ export class GoApp extends HTMLElement {
   private onTap({ point, pin }: { point: number; pin: boolean }) {
     const r = this.room;
     if (!r || r.status !== "playing" || r.you.seat === null) return;
-    // 自分の番でなければ、タップはピン(相談)になる
-    if (pin || this.pinMode || !this.myTurn()) this.send({ t: "pin", point });
-    else this.send({ t: "move", point });
+    // 自分の番でなければ、タップはピン(相談)になる。教育モードではピンを使わない(先生の番はすぐ来るので置く暇が無い)
+    if (pin || this.pinMode || !this.myTurn()) {
+      if (!this.learn) this.send({ t: "pin", point });
+    } else this.send({ t: "move", point });
   }
 
   /** 終局後の棋譜を SGF ファイルにして保存する(端末内で作るだけで、サーバーには送らない) */
@@ -696,7 +697,7 @@ export class GoApp extends HTMLElement {
     if (learn && r.status === "waiting") {
       msg = "あなたは黒1、黒2・黒3は先生(森先生・林先生)です。相手の強さと碁盤を選んで始めましょう。時間制限はありません。";
     } else if (learn && r.status === "playing" && !mine) {
-      msg = `${seatLabel(r, r.turnSeat, this.agent.seats)} の番<span class="hint">盤をタップすると先生にピンで提案できます</span>`;
+      msg = `${seatLabel(r, r.turnSeat, this.agent.seats)} の番`;
     } else if (r.status === "waiting") {
       msg =
         this.conn?.kind === "match"
@@ -761,7 +762,7 @@ export class GoApp extends HTMLElement {
       pins: r.pins,
       ownership: r.result?.reason === "pass" ? r.result.ownership : null,
       hoverColor: mine && !this.pinMode ? myColor : null,
-      pinHover: r.status === "playing" && r.you.seat !== null && (!mine || this.pinMode),
+      pinHover: !learn && r.status === "playing" && r.you.seat !== null && (!mine || this.pinMode),
     };
     if (learn) {
       this.renderLatest(learn);
@@ -817,16 +818,21 @@ export class GoApp extends HTMLElement {
     } else if (r.status === "playing" && r.you.seat !== null) {
       c.innerHTML = `
         <button id="pass" ${mine ? "" : "disabled"}>パス</button>
-        <button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>
+        ${learn ? "" : `<button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>`}
         ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💬 先生に聞く</button>` : ""}
+        ${learn?.canFinish ? `<button id="finish" class="primary" ${mine ? "" : "disabled"} title="KataGo の判定(死に石の判定込み)で数えて終局します">🏁 終局して数える</button>` : ""}
         <button id="resign" class="danger">投了</button>`;
       const ask = c.querySelector("#ask") as HTMLElement | null;
       if (ask && learn) ask.onclick = () => void learn.hint();
       (c.querySelector("#pass") as HTMLElement).onclick = () => this.send({ t: "pass" });
-      (c.querySelector("#pin") as HTMLElement).onclick = () => {
-        this.pinMode = !this.pinMode;
-        this.render();
-      };
+      const pinBtn = c.querySelector("#pin") as HTMLElement | null;
+      if (pinBtn)
+        pinBtn.onclick = () => {
+          this.pinMode = !this.pinMode;
+          this.render();
+        };
+      const fin = c.querySelector("#finish") as HTMLElement | null;
+      if (fin && learn) fin.onclick = () => void learn.finishNow();
       (c.querySelector("#resign") as HTMLElement).onclick = () => {
         const b = c.querySelector("#resign") as HTMLElement;
         if (b.dataset.armed) this.send({ t: "resign" });
