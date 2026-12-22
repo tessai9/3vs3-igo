@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Game } from "../src/shared/game.ts";
-import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, ownershipLoss, placeName, planTalk, summarize } from "../src/shared/coach.ts";
+import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, ownershipLoss, placeName, planTalk, summarize, positionNotes, weakGroups, cutPoints, focusTalk, tendencies, isSettled, ownershipCells } from "../src/shared/coach.ts";
 import { Room } from "../src/shared/room.ts";
 import type { RoomView, ServerMsg } from "../src/shared/protocol.ts";
 
@@ -180,4 +180,63 @@ test("反省会: 総評は序盤・中盤・終盤の出来と、次に意識す
     "あなたの5手のうち、最善・好手が3手、疑問手・悪手が2手でした。序盤は安定していましたが、中盤で形勢を落としやすかったようです。次は、相手が広げたい所はどこか、打つ前に考えてみましょう。",
   );
   assert.match(summarize([{ moveIndex: 0, grade: "best", loss: 0 }], 10), /大きなミスはありませんでした/);
+});
+
+test("盤の様子: 弱い石・切れ目・攻めどき・薄い模様を、打つ点を言わずに言葉にする", () => {
+  const g = board([
+    ".........",
+    ".BB......",
+    ".W.......",
+    ".........",
+    ".........",
+    "......W..",
+    ".....B.W.",
+    "......B..",
+    ".........",
+  ]);
+  // 所有の見込み(黒から見た値): 左上の黒2子は安全、白1子は弱い。右下は黒石が危なく、白の模様は薄い
+  const own = new Float32Array(81).fill(0);
+  for (const p of [g.idx(1, 1), g.idx(2, 1)]) own[p] = 0.9;
+  own[g.idx(1, 2)] = 0.2; // 白1子 → 白から見て -0.2 = 弱い
+  own[g.idx(5, 6)] = 0.1;
+  own[g.idx(6, 7)] = 0.2; // 黒2子は弱い(白から見ると攻めどき)
+  for (const p of [g.idx(6, 5), g.idx(7, 6)]) own[p] = -0.9;
+  for (let x = 6; x < 9; x++) for (let y = 0; y < 4; y++) own[g.idx(x, y)] = -0.5; // 右上は白の薄い模様
+  const weak = weakGroups(g, own, 1);
+  assert.equal(weak.length, 2);
+  assert.deepEqual(weak.map((w) => w.area).sort(), ["下辺", "右下の隅"]);
+  // 右下の黒2子(斜め)には、白に割り込まれる切れ目がある
+  assert.ok(cutPoints(g, own, 1).length >= 1);
+  const notes = positionNotes(g, own);
+  assert.match(notes[0], /黒1子が弱く、攻められると取られそう/);
+  assert.match(notes[1], /黒石に切れ目があり/);
+  assert.match(notes[2], /^左上の隅の白1子は弱いので、攻めどき/);
+  // 最善が白の弱い石のそばで攻める手なら「左上の白1子を攻めること」(座標は出さない)
+  assert.match(focusTalk(g, own, g.idx(0, 2), ["相手の石をアタリにする"]), /^左上の隅の白1子を攻めること$/);
+  assert.doesNotMatch(notes.join(""), /[A-T][0-9]/);
+});
+
+test("反省会のくせ: 深く入ってよい場面・守りすぎ・切られて弱くなった", () => {
+  const t = tendencies([
+    { grade: "dubious", loss: 0.12, bestReasons: ["広い所に先回りする"], ownPlayed: 0.6, ownBest: -0.5 },
+    { grade: "ok", loss: 0.06, bestReasons: ["広い所に先回りする"], ownPlayed: 0.5, ownBest: -0.4 },
+    { grade: "bad", loss: 0.3, bestReasons: ["自分の石をつなぐ"], problem: "attack", ownPlayed: 0.9, ownBest: 0.3 },
+    { grade: "good", loss: 0.01, bestReasons: [], ownPlayed: 0.9, ownBest: -0.9 },
+  ]);
+  assert.equal(t[0].key, "shallow");
+  assert.equal(t[0].count, 2);
+  assert.ok(t.some((x) => x.key === "cut" && x.count === 1));
+  assert.ok(t.some((x) => x.key === "overguard" && x.count === 1));
+});
+
+test("境界がほぼ決まれば終局して数えられる(死に石は所有の見込みで相手のもの)", () => {
+  const g = board(["BBBBW", "B.BWW", "BBBW.", "BBWW.", "BWW.."]);
+  const own = new Float32Array(25).map((_, p) => (g.board[p] === 1 || p === g.idx(1, 1) ? 0.95 : -0.95));
+  assert.equal(isSettled(g, own), true);
+  own[g.idx(4, 4)] = 0.4; // まだ決まっていない所が増えると、まだ
+  own[g.idx(3, 4)] = 0.4;
+  assert.equal(isSettled(g, own), false);
+  assert.deepEqual(ownershipCells([0.9, -0.9, 0.1]), [1, 2, 0]);
+  // 序盤(空点が多い)は数えない
+  assert.equal(isSettled(new Game(9), new Float32Array(81).fill(0.9)), false);
 });

@@ -307,3 +307,197 @@ export function summarize(moves: SummaryMove[], totalMoves: number): string {
   else parts.push(`次は、${advice[top ?? ""] ?? "大きい所はどこか、打つ前に盤全体を見渡してみましょう。"}`);
   return parts.join("");
 }
+
+// ---- 盤の様子を具体的な言葉にする(どの石が弱い・切れ目・薄い模様)。打つ場所そのものは言わない ----
+
+export interface GroupInfo {
+  color: Color;
+  stones: number[];
+  libs: number;
+  /** 持ち主から見た所有の平均(1 = 安全、-1 = ほぼ取られている) */
+  safety: number;
+  area: string;
+}
+
+const colorWord = (c: Color) => (c === 1 ? "黒" : "白");
+
+/** 盤上の連と、その安全さ。own は手番側から見た所有(KataGo の ownership) */
+export function groupsOf(game: Game, own: ArrayLike<number>): GroupInfo[] {
+  const seen = new Set<number>();
+  const out: GroupInfo[] = [];
+  for (let p = 0; p < game.board.length; p++) {
+    const c = game.board[p];
+    if (c === 0 || seen.has(p)) continue;
+    const g = game.group(game.board, p);
+    for (const s of g.stones) seen.add(s);
+    const sign = c === game.toPlay ? 1 : -1;
+    const safety = g.stones.reduce((a, s) => a + own[s] * sign, 0) / g.stones.length;
+    out.push({ color: c as Color, stones: g.stones, libs: g.liberties.size, safety, area: areaName(game.size, g.stones) });
+  }
+  return out;
+}
+
+/** 弱い連(取られそう・ダメが少ない)。大きい順 */
+export function weakGroups(game: Game, own: ArrayLike<number>, color: Color): GroupInfo[] {
+  return groupsOf(game, own)
+    .filter((g) => g.color === color && g.safety > -0.6 && (g.safety < 0.35 || (g.libs <= 2 && g.safety < 0.8)))
+    .sort((a, b) => b.stones.length - a.stones.length);
+}
+
+/** 「右上の黒3子(ダメ2つ)」のような呼び方 */
+export function groupName(g: GroupInfo): string {
+  return `${g.area}の${colorWord(g.color)}${g.stones.length}子${g.libs <= 2 ? `(ダメ${g.libs}つ)` : ""}`;
+}
+
+/** color の石どうしの切れ目(相手に割り込まれると2つに分かれる空点)。危ない連の近くだけ */
+export function cutPoints(game: Game, own: ArrayLike<number>, color: Color): number[] {
+  const groups = groupsOf(game, own);
+  const idOf = new Map<number, GroupInfo>();
+  for (const g of groups) for (const s of g.stones) idOf.set(s, g);
+  const out: number[] = [];
+  for (let p = 0; p < game.board.length; p++) {
+    if (game.board[p] !== 0) continue;
+    const mine = new Set<GroupInfo>();
+    for (const n of game.neighbors(p)) if (game.board[n] === color) mine.add(idOf.get(n)!);
+    if (mine.size < 2 || ![...mine].some((g) => g.safety < 0.7)) continue;
+    // 相手がそこに打てて、打った石がすぐ取られないなら切られる
+    const r = game.tryPlay(p, opponent(color));
+    if (r.ok && game.group(r.board!, p).liberties.size >= 2) out.push(p);
+  }
+  return out;
+}
+
+/** 相手の模様のうち、まだ薄い(深く入れる)所。点が少なければ null */
+export function thinFramework(game: Game, own: ArrayLike<number>, color: Color): string | null {
+  const sign = color === game.toPlay ? 1 : -1;
+  const pts: number[] = [];
+  for (let p = 0; p < game.board.length; p++) {
+    const v = own[p] * sign;
+    if (game.board[p] === 0 && v < -0.25 && v > -0.75) pts.push(p);
+  }
+  return pts.length >= Math.max(4, game.board.length / 12) ? areaName(game.size, [pts[Math.floor(pts.length / 2)]]) : null;
+}
+
+/** 手番側(生徒)にとって、今の盤で気にするとよいこと(大事な順、最大3つ) */
+export function positionNotes(game: Game, own: ArrayLike<number>): string[] {
+  const me = game.toPlay;
+  const notes: string[] = [];
+  const myWeak = weakGroups(game, own, me);
+  const theirWeak = weakGroups(game, own, opponent(me));
+  if (myWeak[0]) notes.push(`${groupName(myWeak[0])}が弱く、攻められると取られそうです`);
+  const cuts = cutPoints(game, own, me);
+  if (cuts.length) notes.push(`${areaName(game.size, cuts.slice(0, 2))}の${colorWord(me)}石に切れ目があり、切られると弱い石が増えます`);
+  if (theirWeak[0]) notes.push(`${groupName(theirWeak[0])}は弱いので、攻めどきです`);
+  const thin = thinFramework(game, own, me);
+  if (thin) notes.push(`相手の${thin}の模様はまだ薄く、深く入っても生きられそうです`);
+  return notes.slice(0, 3);
+}
+
+const near = (game: Game, p: number, stones: number[], d = 2) => {
+  const [x, y] = game.xy(p);
+  return stones.some((s) => {
+    const [sx, sy] = game.xy(s);
+    return Math.abs(sx - x) + Math.abs(sy - y) <= d;
+  });
+};
+
+/** 最善手が何をする手かを、場所を明かさずに石や模様の言葉で言う(「右上の黒3子を守ること」など) */
+export function focusTalk(game: Game, own: ArrayLike<number>, best: number | null, bestReasons: string[]): string {
+  if (best === null) return "もう打つ所が無いのでパスすること";
+  const me = game.toPlay;
+  const intent = intentOf(bestReasons);
+  const area = areaName(game.size, [best]);
+  const mine = weakGroups(game, own, me).find((g) => near(game, best, g.stones));
+  const theirs = weakGroups(game, own, opponent(me)).find((g) => near(game, best, g.stones));
+  if (intent === "save" && mine) return `${groupName(mine)}を先に守ること`;
+  if ((intent === "capture" || intent === "attack") && theirs) return `${groupName(theirs)}を${intent === "capture" ? "取ること" : "攻めること"}`;
+  if (cutPoints(game, own, me).some((c) => near(game, best, [c], 1))) return `${area}の切れ目を先につないで、石を強くすること`;
+  if (mine) return `${groupName(mine)}を強くすること`;
+  if (theirs) return `${groupName(theirs)}に迫ること`;
+  const thin = thinFramework(game, own, me);
+  // own は手番側から見た値。最善が相手の模様の中なら「入る」手
+  if (own[best] < -0.25) return `${thin ?? area}の相手の模様に${thin ? "深く" : ""}入って削ること`;
+  switch (intent) {
+    case "reduce":
+      return `${area}の相手の勢力を削ること`;
+    case "endgame":
+      return `${area}の境界を先に決めること`;
+    case "corner":
+      return `${area.endsWith("隅") ? area : `${area}の隅`}を先に押さえること`;
+    default:
+      return `${area}の広い所に先回りすること`;
+  }
+}
+
+/** 反省会の傾向分析に使う、1手ぶんの記録 */
+export interface TendencyMove {
+  grade: Grade;
+  loss: number;
+  bestReasons: string[];
+  problem?: Intent | "self-atari";
+  /** 打つ前の局面での、打った点・最善の点の所有(生徒から見た値) */
+  ownPlayed?: number;
+  ownBest?: number;
+}
+
+/** 何度も出た打ち方のくせ。多い順に「◯回: 説明」 */
+export function tendencies(ms: TendencyMove[]): { key: string; count: number; text: string; advice: string }[] {
+  const miss = ms.filter((m) => m.grade !== "best" && m.grade !== "good");
+  const kinds: { key: string; test: (m: TendencyMove) => boolean; text: string; advice: string }[] = [
+    {
+      key: "shallow",
+      test: (m) => m.ownBest !== undefined && m.ownPlayed !== undefined && m.ownBest < -0.25 && m.ownPlayed > 0.25,
+      text: "相手の地にもっと深く入ってよい場面で、自分の陣地側に打った",
+      advice: "相手の模様がまだ薄いうちは、遠慮せず深く入って打ってみましょう。生きられることが多いです。",
+    },
+    {
+      key: "overguard",
+      test: (m) => m.ownPlayed !== undefined && m.ownPlayed > 0.7,
+      text: "もう自分の地になっている所に打った(守りすぎ)",
+      advice: "自分の地がもう固い所は手を抜いて、まだ決まっていない所に回りましょう。",
+    },
+    {
+      key: "cut",
+      test: (m) => m.problem === "attack" || m.problem === "capture",
+      text: "そのあと切られたり攻められたりして、石が弱く(取られやすく)なった",
+      advice: "石と石の間に切れ目が無いか確かめ、弱い石は先につないで守りましょう。",
+    },
+    {
+      key: "selfatari",
+      test: (m) => m.problem === "self-atari",
+      text: "打った石がアタリになった",
+      advice: "打った石のダメ(逃げ道)がいくつ残るか、打つ前に数えましょう。",
+    },
+    {
+      key: "missedattack",
+      test: (m) => ["capture", "attack"].includes(intentOf(m.bestReasons)),
+      text: "相手の弱い石を攻める・取るチャンスを逃した",
+      advice: "相手の石のダメが少ないときは、攻めるチャンスがないか先に探しましょう。",
+    },
+  ];
+  return kinds
+    .map((k) => ({ key: k.key, count: miss.filter(k.test).length, text: k.text, advice: k.advice }))
+    .filter((k) => k.count > 0)
+    .sort((a, b) => b.count - a.count);
+}
+
+/**
+ * KataGo の所有の見込みで、もう境界が決まっているか(とことんヨセなくても数えられるか)。
+ * own は手番側から見た値。決まっていない空点・石がほとんど無ければ true
+ */
+export function isSettled(game: Game, own: ArrayLike<number>): boolean {
+  const empties = game.board.filter((c) => c === 0).length;
+  if (empties > game.board.length * 0.55) return false;
+  let unsettled = 0;
+  for (let p = 0; p < game.board.length; p++) {
+    const v = Math.abs(own[p]);
+    // 空点のダメ(どちらの地でもない所)は 0 付近なので数えない。0.25〜0.75 は「まだ決まっていない」
+    if (v > 0.25 && v < 0.75) unsettled++;
+  }
+  return unsettled <= Math.max(1, Math.floor(game.size / 9));
+}
+
+/** 所有の見込みで数える(死に石は相手のものとして数える)。own は黒から見た値 */
+export function ownershipCells(own: ArrayLike<number>): (0 | 1 | 2)[] {
+  return Array.from(own, (v) => (v > 0.5 ? 1 : v < -0.5 ? 2 : 0));
+}
