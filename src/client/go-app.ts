@@ -18,7 +18,7 @@ import { AgentLink } from "./agent-link.js";
 import { AgentSeats } from "./agent-seats.js";
 import { AgentProxy, gameFromView, seatTag } from "./agent-proxy.js";
 import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentBoxEvent, type AgentInfo } from "./agent-box.js";
-import { CLOSE_IDLE, stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
+import { CLOSE_IDLE, kanjiCoords, stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
 import { loadEvaluator } from "./nn-cpu.js";
 import { runAnalysis } from "./agent-analysis.js";
 import type { Analysis } from "../shared/agent-events.js";
@@ -457,8 +457,8 @@ export class GoApp extends HTMLElement {
     if (m.t === "analyze") return void this.answerAnalyze(m.req, m.moves);
     if (this.learn) return this.learn.onAgent(m);
     if (m.t === "say") {
-      const playing = this.room?.status === "playing";
-      this.toast(`🤖 ${playing ? stripCoords(m.text) : m.text}`);
+      const r = this.room;
+      this.toast(`🤖 ${!r ? m.text : r.status === "playing" ? stripCoords(m.text) : kanjiCoords(r.size, m.text)}`);
     } else if (m.t === "agent" && m.active !== this.agentWasActive) {
       this.agentWasActive = m.active;
       this.toast(m.active ? "AIエージェントがつながりました。待機中に席の🤖で座らせられます" : "AIエージェントが離れました(その席はCPUが打ちます)");

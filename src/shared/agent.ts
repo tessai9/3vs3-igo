@@ -49,6 +49,23 @@ export function parseCoord(size: number, s: string): number | null | undefined {
   return (size - row) * size + x;
 }
 
+const KANJI = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+/** 1〜19 を漢数字にする */
+const kanjiNumber = (n: number) => (n >= 10 ? "十" : "") + KANJI[n % 10];
+
+/** 点を日本の棋譜の読み方にする(左から数えた列 の 上から数えた行。9路の C5 は「三の五」) */
+export function kanjiPoint(size: number, point: number): string {
+  return `${kanjiNumber((point % size) + 1)}の${kanjiNumber(Math.floor(point / size) + 1)}`;
+}
+
+/** 文の中の D4 のような座標を「四の六」に直す(エージェントは D4 で話し、画面には漢数字で出す)。盤に無い座標は触らない */
+export function kanjiCoords(size: number, text: string): string {
+  return text.replace(/(?<![A-Za-z0-9])[A-HJ-T](?:1[0-9]|[1-9])(?![0-9A-Za-z])/g, (m) => {
+    const p = parseCoord(size, m);
+    return p === undefined || p === null ? m : kanjiPoint(size, p);
+  });
+}
+
 /** 盤を文字で表す(X=黒 O=白 .=空き、最後の手は ( ) で囲む) */
 export function boardText(game: { size: number; board: Cell[]; moves: { point: number | null }[] }): string {
   const n = game.size;
@@ -79,7 +96,9 @@ export function boardText(game: { size: number; board: Cell[]; moves: { point: n
 export function stripCoords(text: string): string {
   return text
     .replace(/(?<![A-Za-z0-9])[A-HJ-Ta-hj-t](?:1[0-9]|[1-9])(?![0-9A-Za-z])/g, "ここ")
-    .replace(/(?<![0-9])\d{1,2}\s*[-－の]\s*\d{1,2}(?![0-9])/g, "ここ");
+    .replace(/(?<![0-9])\d{1,2}\s*[-－の]\s*\d{1,2}(?![0-9])/g, "ここ")
+    // 「三の五」「3の五」。「唯一の一手」「第一の三子」のような数え方は座標ではない
+    .replace(/(?<![0-9一二三四五六七八九十第唯])(?:\d{1,2}|十?[一二三四五六七八九]|十)の(?:十[一二三四五六七八九]?|[一二三四五六七八九])(?![一二三四五六七八九十手子目つ団番段度路線本局回])/g, "ここ");
 }
 
 // ---- 中継とブラウザのあいだのメッセージ ----
