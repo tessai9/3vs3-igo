@@ -21,6 +21,7 @@ import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentBoxEvent, type Age
 import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
 import { loadEvaluator } from "./nn-cpu.js";
 import { runAnalysis } from "./agent-analysis.js";
+import { FinishOffer } from "./finish-offer.js";
 import type { Game } from "../shared/game.js";
 
 /** サーバーなし(GitHub Pages など)ではブラウザ内で部屋を動かし、CPUと対局する */
@@ -73,6 +74,8 @@ export class GoApp extends HTMLElement {
   private lastTurnSeat = -1;
   private ai: NnCpu | null = null;
   private learn: LearnSession | null = null;
+  /** CPU対戦で、境界が決まったら数えて終局できるようにする(教育モードは LearnSession が持つ) */
+  private finishOffer: FinishOffer | null = null;
   /** 教育モードの振り返りで盤に出している手(何手目)。null は今の局面 */
   private reviewSel: number | null = null;
   /** 外部AIエージェント(MCP)。教育モードの先生、CPU対戦・友達部屋の空席に座らせられる */
@@ -340,6 +343,10 @@ export class GoApp extends HTMLElement {
     ai.preload();
     const room = new Room("local", { cpu: (g, seat) => this.localCpu(g, seat), cpuDelayMs: 500 });
     this.localRoom = room;
+    // 簡易CPUを選んでいても、判定には軽いネットを使う
+    this.finishOffer = new FinishOffer(room, async (g) => (await loadEvaluator(AI_LEVELS[ai.level].model ?? AI_LEVELS.b6.model!))(g));
+    this.finishOffer.onUpdate = () => this.room && this.render();
+    this.finishOffer.onOffer = () => this.toast("もう境界はほぼ決まりました。「終局して数える」で、最後までヨセなくても終われます");
     room.join("me", (m) => this.receive(m));
     this.$("#conn").textContent = "オフライン(CPU対戦)";
     this.$("#conn").className = "conn ok";
@@ -628,6 +635,7 @@ export class GoApp extends HTMLElement {
       this.clockOffset = m.room.serverNow - Date.now();
       this.room = m.room;
       this.narrate(m.room);
+      this.finishOffer?.update(m.room);
       this.render();
     }
   }
@@ -845,7 +853,7 @@ export class GoApp extends HTMLElement {
         ${learn ? "" : `<button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>`}
         ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💬 先生に聞く</button>` : ""}
         ${learn ? `<button id="askmove" class="${this.askMoveMode ? "on" : ""}" ${mine && learn.aiState === "ready" ? "" : "disabled"}>🤔 この手どう?</button>` : ""}
-        ${learn?.canFinish ? `<button id="finish" class="primary" ${mine ? "" : "disabled"} title="KataGo の判定(死に石の判定込み)で数えて終局します">🏁 終局して数える</button>` : ""}
+        ${learn?.canFinish || this.finishOffer?.canFinish ? `<button id="finish" class="primary" ${mine && (learn || this.finishOffer?.ready) ? "" : "disabled"} title="KataGo の判定(死に石の判定込み)で数えて終局します">🏁 終局して数える</button>` : ""}
         <button id="resign" class="danger">投了</button>`;
       const ask = c.querySelector("#ask") as HTMLElement | null;
       if (ask && learn) ask.onclick = () => void learn.hint();
@@ -863,7 +871,7 @@ export class GoApp extends HTMLElement {
           this.render();
         };
       const fin = c.querySelector("#finish") as HTMLElement | null;
-      if (fin && learn) fin.onclick = () => void learn.finishNow();
+      if (fin) fin.onclick = () => (learn ? void learn.finishNow() : this.finishOffer?.finish());
       (c.querySelector("#resign") as HTMLElement).onclick = () => {
         const b = c.querySelector("#resign") as HTMLElement;
         if (b.dataset.armed) this.send({ t: "resign" });
