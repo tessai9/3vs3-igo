@@ -3,7 +3,7 @@
 //
 // 分担: 打つ手の強さは KataGo が持つ。エージェントは KataGo の候補手から方針に合う手を選び、
 // 生徒への講評・方針・質問への答えを言葉にする。対局中は座標をチャットに出さない(反省会で出す)。
-import type { GameEvent, Situation, TurnInfo } from "./agent-events.js";
+import type { Analysis, GameEvent, Situation, TurnInfo } from "./agent-events.js";
 import type { Cell } from "./game.js";
 
 /** 先生の番で、エージェントの返事を待つ上限。これを過ぎたら KataGo の最善手で打つ */
@@ -110,7 +110,9 @@ export type HostMsg =
   /** 今の局面(エージェントが get_situation で読む) */
   | { t: "situation"; s: Situation }
   /** 待ちきれず KataGo で打った(この番への play_move は「期限切れ」と答える) */
-  | { t: "turn_expired"; req: number };
+  | { t: "turn_expired"; req: number }
+  /** analyze の答え(KataGo の読みの項目。文は中継が agent-events.ts の analysisText で組み立てる) */
+  | { t: "analysis"; req: number; a: Analysis };
 
 /** 中継 → ブラウザ */
 export type LinkMsg =
@@ -120,4 +122,6 @@ export type LinkMsg =
   | { t: "say"; teacher: number; text: string }
   | { t: "play"; req: number; move: string; comment?: string }
   /** your_turn がエージェントに初めて渡った(ブラウザはここから期限を数え直せる) */
-  | { t: "delivered"; req: number };
+  | { t: "delivered"; req: number }
+  /** エージェントが KataGo に聞きたい(今の局面から moves を打った局面を読む) */
+  | { t: "analyze"; req: number; moves: string[] };

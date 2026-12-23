@@ -178,7 +178,7 @@ export interface SearchResult {
   /** 手番側の勝率の見込み */
   winrate: number;
   /** ルートの候補手(訪問数の多い順)。-1 ではなく null がパス。winrate は手番側から見た値(未訪問なら null) */
-  candidates: { move: number | null; visits: number; prior: number; winrate: number | null }[];
+  candidates: { move: number | null; visits: number; prior: number; winrate: number | null; /** 読み筋(この手から) */ pv?: (number | null)[] }[];
   /** ルート局面の所有の見込み(手番側から見て -1〜1) */
   ownership: Float32Array;
 }
@@ -314,10 +314,23 @@ export async function search(game: Game, evaluate: Evaluator, opts: SearchOption
   const candidates = root.moves
     .map((mv, i) => {
       const c = root.children[i];
-      return { move: mv < 0 ? null : mv, visits: c?.n ?? 0, prior: root.priors[i], winrate: c ? 1 - c.w / c.n : null };
+      return { move: mv < 0 ? null : mv, visits: c?.n ?? 0, prior: root.priors[i], winrate: c ? 1 - c.w / c.n : null, pv: [mv < 0 ? null : mv, ...pvOf(c)] };
     })
     .sort((a, b) => b.visits - a.visits || b.prior - a.prior);
   return { move: m < 0 ? null : m, visits, winrate: root.w / root.n, candidates, ownership: rootEval.ownership };
+}
+
+/** その局面からの読み筋(いちばん多く読んだ手をたどる。最大6手) */
+function pvOf(node: Node | null): (number | null)[] {
+  const out: (number | null)[] = [];
+  while (node && out.length < 6) {
+    let bi = -1;
+    for (let i = 0; i < node.children.length; i++) if ((node.children[i]?.n ?? 0) > (bi < 0 ? 1 : node.children[bi]!.n)) bi = i;
+    if (bi < 0) break;
+    out.push(node.moves[bi] < 0 ? null : node.moves[bi]);
+    node = node.children[bi];
+  }
+  return out;
 }
 
 /** 事前確率から温度つきで選ぶ(確率の小さい手は除外) */

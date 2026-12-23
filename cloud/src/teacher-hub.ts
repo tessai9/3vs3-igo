@@ -2,7 +2,7 @@
 // ブラウザ(教育モード)から届く出来事をためておき、エージェントが MCP の wait_for_event で受け取る。
 // エージェントの発言(say)と着手(play_move)はブラウザへ送る。
 import { AGENT_IDLE_MS, AGENT_SAY_MAX, type AgentCandidate, type HostMsg, type LinkMsg } from "../../src/shared/agent.js";
-import { cleanCandidates, eventText, situationText, turnText } from "../../src/shared/agent-events.js";
+import { analysisText, cleanCandidates, eventText, isMove, quoted, situationText, turnText } from "../../src/shared/agent-events.js";
 
 export interface LinkEvent {
   seq: number;
@@ -33,6 +33,10 @@ interface AnsweredTurn {
 const MAX_EVENTS = 200;
 /** 1回の wait_for_event で渡す最大数(遅れて繋いだときに古いものまで渡さない) */
 const MAX_DELIVER = 24;
+/** analyze で、ブラウザの読みを待つ上限 */
+const ANALYZE_TIMEOUT_MS = 12_000;
+/** 同じ先生の同じ発言は、この時間内なら送り直しとみなして1回だけ出す */
+const SAY_DEDUP_MS = 120_000;
 /** 「最終応答」の知らせを送る最短の間隔 */
 const SEEN_EVERY_MS = 3_000;
 /**
@@ -42,6 +46,8 @@ const SEEN_EVERY_MS = 3_000;
 const TURN_TTL_MS = 50_000;
 /** 渡したのに答えが無い番は、wait_for_event のたびにこの秒数を過ぎたら渡し直す(返事を取りこぼした場合のため) */
 const REDELIVER_AFTER_MS = 3_000;
+/** 質問に添える、最近のやりとりの数 */
+const TALK_MAX = 8;
 /** ブラウザがいないまま、この時間を過ぎたら出来事を待たせずに返す(エージェントが空回りで待ち続けないように) */
 const HOST_GONE_MS = 3 * 60_000;
 
@@ -53,6 +59,13 @@ export class TeacherHub {
   private waiters = new Set<() => void>();
   private pendingTurn: PendingTurn | null = null;
   private answered: AnsweredTurn | null = null;
+  /** 最近の発言(返事が届かず送り直された say を二重に出さないため) */
+  private recentSays: { key: string; at: number }[] = [];
+  /** analyze の答え待ち */
+  private analyses = new Map<number, (text: string | null) => void>();
+  private analyzeReq = 0;
+  /** 最近のやりとり(質問に添える) */
+  private talk: string[] = [];
   private lastAgentAt = 0;
   private lastSeenSent = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,6 +94,12 @@ export class TeacherHub {
       this.pendingTurn = { req: Number(m.req), teacher: Number(m.teacher) === 1 ? 1 : 0, candidates, at: this.now(), seq: this.seq, deliveredAt: 0 };
       return;
     }
+    if (m.t === "analysis") {
+      const r = this.analyses.get(Number(m.req));
+      this.analyses.delete(Number(m.req));
+      r?.(analysisText(m.a).slice(0, 6000));
+      return;
+    }
     if (m.t === "turn_expired") {
       const t = this.pendingTurn;
       if (t && t.req === Number(m.req)) {
@@ -91,7 +110,14 @@ export class TeacherHub {
     }
     if (m.t === "event") {
       const e = eventText(m.ev);
-      if (e) this.push(e.kind, e.text);
+      if (!e) return;
+      // 質問には、それまでのやりとり(生徒の質問とエージェントの発言)を添える。会話の続きとして答えられるように
+      const ev = m.ev as { kind?: unknown; text?: unknown; move?: unknown };
+      if (e.kind === "question" || e.kind === "move_question") {
+        if (this.talk.length) e.text += `\n最近の会話:\n${this.talk.join("\n")}`;
+        this.addTalk(`生徒: ${e.kind === "question" ? quoted(ev.text, 200) : `「${isMove(ev.move) ? ev.move : "?"} に打ったらどう?」`}`);
+      }
+      this.push(e.kind, e.text);
     }
   }
 
@@ -194,13 +220,24 @@ export class TeacherHub {
     return this.events.filter((e) => e.seq > this.cursor);
   }
 
-  /** 先生として話す。うまくいかなければ理由を返す */
-  say(teacher: number, text: string): string | null {
+  /**
+   * 先生として話す。うまくいかなければ理由を返す。
+   * 返事が届かず同じ発言を送り直したときは、画面に二重に出さず "duplicate" を返す
+   */
+  say(teacher: number, text: string): string | null | "duplicate" {
     if (!this.hostConnected) return "生徒のブラウザがつながっていません。";
     const t = String(text ?? "").trim();
     if (!t) return "text が空です。";
     if (t.length > AGENT_SAY_MAX) return `長すぎます(${AGENT_SAY_MAX}文字まで)。短く分けてください。`;
-    this.toHost({ t: "say", teacher: teacher === 1 ? 1 : 0, text: t });
+    const who = teacher === 1 ? 1 : 0;
+    const now = this.now();
+    const key = `${who}:${t}`;
+    this.recentSays = this.recentSays.filter((x) => now - x.at < SAY_DEDUP_MS);
+    if (this.recentSays.some((x) => x.key === key)) return "duplicate";
+    this.recentSays.push({ key, at: now });
+    if (this.recentSays.length > 20) this.recentSays.shift();
+    this.toHost({ t: "say", teacher: who, text: t });
+    this.addTalk(`あなた: ${t}`);
     return null;
   }
 
@@ -229,6 +266,30 @@ export class TeacherHub {
     return { ok: true, text: `打ちました(${c.move} を受け付けました)。` };
   }
 
+  /**
+   * KataGo に聞く: ブラウザに、今の局面から moves を打った局面を読んでもらい、その文章を返す。
+   * 読むのはブラウザ(生徒の端末)なので、つながっていなければ断る
+   */
+  async analyze(moves: unknown, timeoutMs = ANALYZE_TIMEOUT_MS): Promise<string> {
+    if (!this.hostConnected) return "生徒のブラウザがつながっていないので、読めません。";
+    if (this.analyses.size >= 2) return "前の analyze を読んでいる途中です。答えが返ってから呼んでください。";
+    const list = (Array.isArray(moves) ? moves : []).slice(0, 8).map((m) => String(m).slice(0, 8));
+    const req = ++this.analyzeReq;
+    const text = await new Promise<string | null>((resolve) => {
+      this.analyses.set(req, resolve);
+      setTimeout(() => {
+        if (this.analyses.delete(req)) resolve(null);
+      }, timeoutMs);
+      this.toHost({ t: "analyze", req, moves: list });
+    });
+    return text ?? "読み終わりませんでした(生徒の端末が忙しいか、つながりが切れています)。少しあとでもう一度呼んでください。";
+  }
+
+  private addTalk(line: string) {
+    this.talk.push(line.slice(0, 300));
+    if (this.talk.length > TALK_MAX) this.talk.shift();
+  }
+
   /** いま答えを待っている先生の番(get_situation 用) */
   turnInfo(): PendingTurn | null {
     const t = this.pendingTurn;
@@ -237,6 +298,8 @@ export class TeacherHub {
 
   dispose() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    for (const r of this.analyses.values()) r(null);
+    this.analyses.clear();
     for (const w of this.waiters) w();
   }
 }

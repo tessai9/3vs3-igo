@@ -3,12 +3,12 @@
 import { BLACK, Game } from "../shared/game.js";
 import { cpuMove } from "../shared/cpu.js";
 import { search, type Evaluator, type SearchResult } from "../shared/nn.js";
-import { adviceTalk, areaName, describeMove, explainMove, focusTalk, GRADE_LABEL, gradeMove, intentOf, isSettled, ownershipCells, planTalk, positionNotes, summarize, tendencies, toneOf, type Grade, type Intent, type MistakeInput } from "../shared/coach.js";
+import { adviceTalk, areaName, consultFacts, describeMove, placeName, explainMove, focusTalk, GRADE_LABEL, gradeMove, intentOf, isSettled, ownershipCells, planTalk, positionNotes, summarize, tendencies, toneOf, type Grade, type Intent, type MistakeInput } from "../shared/coach.js";
 import { Room } from "../shared/room.js";
 import type { ServerMsg } from "../shared/protocol.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
 import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
-import type { StudentNote } from "../shared/agent-events.js";
+import type { QuestionCtx, StudentNote } from "../shared/agent-events.js";
 import { AgentSeats, candidatesOf } from "./agent-seats.js";
 
 /** 終局後、エージェントの反省会を待つ時間。過ぎたらいつもの先生が総評する */
@@ -226,9 +226,83 @@ export class LearnSession {
   /** 生徒から先生への質問(エージェントがいるときだけ) */
   ask(text: string) {
     const t = text.trim().slice(0, 200);
-    if (!t || !this.agentActive) return;
+    if (!t) return;
     this.say(-2, t);
-    this.agent.event({ kind: "question", text: t });
+    if (this.agentActive) void this.sendQuestion(t);
+    else void this.ruleAnswer(t);
+  }
+
+  /** エージェントがいないとき: よくある相談(踏み込んでいい?・一段落?・どこが危ない?)に、KataGo の見立てで答える */
+  private async ruleAnswer(t: string) {
+    const game = this.room.gameClone();
+    if (this.room.snapshot().status !== "playing" || game.toPlay !== BLACK) return this.say(0, "あなたの番のときに聞いてくださいね。");
+    const a = await this.analyze(game);
+    if (!a) return this.say(-1, "AIが使えないので、先生は答えられません。");
+    const facts = consultFacts(game, a.ownership, a.winrate, a.candidates);
+    const pick = (head: string) => facts.find((f) => f.head === head)?.text ?? "";
+    if (/踏み込|強気|入って|攻め/.test(t)) return this.say(0, `${pick("形勢")}。${pick("踏み込み")}。`);
+    if (/一段落|区切|終わ|手を抜/.test(t)) return this.say(0, `${pick("戦いの区切り")}。`);
+    const notes = positionNotes(game, a.ownership);
+    this.say(0, notes.length ? `${notes.slice(0, 2).join("。")}。` : `大きな弱点はありません。${pick("形勢")}。`);
+  }
+
+  /**
+   * 質問に今の局面の見立てを付けてエージェントに渡す(踏み込んだ答えのため)。
+   * 送るのは項目だけで、文は中継が組み立てる。それまでの会話は中継が覚えていて添える
+   */
+  private async sendQuestion(t: string) {
+    const game = this.room.gameClone();
+    const playing = this.room.snapshot().status === "playing";
+    const a = playing ? await this.analyze(game) : null;
+    const last = this.reviews.at(-1);
+    const black = game.toPlay === BLACK;
+    const ctx: QuestionCtx | undefined = a
+      ? {
+          no: game.moves.length,
+          turnSeat: this.room.turnSeat(),
+          win: black ? a.winrate : 1 - a.winrate,
+          ...(black ? { notes: positionNotes(game, a.ownership).slice(0, 3), facts: consultFacts(game, a.ownership, a.winrate, a.candidates) } : {}),
+          ...(last ? { last: { no: last.moveIndex + 1, move: toCoord(game.size, last.point), grade: last.grade, loss: last.loss } } : {}),
+        }
+      : undefined;
+    this.agent.event({ kind: "question", text: t, ctx });
+  }
+
+  /**
+   * 「この手どう?」: 生徒が考えた手を、打たずに先生に相談する。
+   * KataGo でその手の評価と、相手の応手を読んで、先生が理由つきで答える(もっと良い手の場所は言わない)
+   */
+  async askMove(point: number) {
+    if (this.room.turnSeat() !== STUDENT_SEAT || this.room.snapshot().status !== "playing") return;
+    const before = this.room.gameClone();
+    if (!before.tryPlay(point).ok) return this.say(-1, "そこには打てません。");
+    const idx = before.moves.length;
+    this.say(-2, `${placeName(before.size, point)}のこの点に打ったらどうですか?`);
+    const a = await this.analyze(before);
+    const after = before.clone();
+    after.play(point);
+    const b = await this.analyze(after);
+    if (!a || !b || this.room.gameClone().moves.length !== idx) return;
+    const best = LearnSession.bestMove(a);
+    const played = LearnSession.winOf(a, point) ?? 1 - b.winrate;
+    const loss = Math.max(0, LearnSession.bestWin(a) - played);
+    const grade = gradeMove(loss, point === best);
+    const reasons = describeMove(before, point);
+    const reply = LearnSession.bestMove(b);
+    const replyReasons = describeMove(after, reply);
+    const threat = reply !== null ? REPLY_TALK[intentOf(replyReasons)]?.(areaName(before.size, [reply])) ?? "" : "";
+    const focus = focusTalk(before, a.ownership, best, describeMove(before, best));
+    if (this.agentActive) {
+      this.agent.event({ kind: "move_question", no: idx + 1, move: toCoord(before.size, point), reasons, grade, loss, win: played, reply: toCoord(before.size, reply), replyReasons, focus });
+      return;
+    }
+    const good = grade === "best" || grade === "good";
+    this.say(
+      0,
+      good
+        ? `いい手だと思います。${reasons.length ? `${join(reasons)}、という狙いが良いですね。` : ""}${threat ? `打ったあとは、${threat.replace(/^この手だと、/, "")}` : ""}`
+        : `${GRADE_LABEL[grade]}くらいです。${threat}それより今は、${focus}を考えたいですね。`,
+    );
   }
 
   // ---- 解析 ----
