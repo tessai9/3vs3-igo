@@ -123,3 +123,63 @@ test("全員が抜けた部屋ではCPUが打ち続けず、誰かが戻ると�
   assert.ok(v.view().moveCount >= 2, "戻ったらCPUの手番が進む");
   room.dispose();
 });
+
+test("投了の賛成制: 過半数で投了、押し直しで取り消し、味方が切断した直後も1人では投了できない", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const room = new Room("t", { cpuDelayMs: 60_000, moveSeconds: 6000, resignVote: true });
+  const a = connect(room, "a", "あ", "ka");
+  connect(room, "b", "い", "kb");
+  const w = connect(room, "w", "白", "kw");
+  room.handle("a", { t: "sit", seat: 0 });
+  room.handle("b", { t: "sit", seat: 1 });
+  room.handle("w", { t: "sit", seat: 3 });
+  room.handle("a", { t: "start", size: 9 });
+  room.handle("a", { t: "resign" });
+  assert.equal(a.view().status, "playing");
+  assert.deepEqual(a.view().resign, { votes: 1, needed: 2, mine: true });
+  assert.equal(w.view().resign?.votes, 0);
+  room.handle("a", { t: "resign" });
+  assert.equal(a.view().resign?.votes, 0);
+  room.leave("b");
+  room.handle("a", { t: "resign" });
+  assert.equal(a.view().status, "playing", "切断した直後は、まだ人数に数える");
+  room.handle("a", { t: "resign" });
+  t.mock.timers.tick(61_000);
+  room.handle("a", { t: "resign" });
+  assert.equal(a.view().status, "ended");
+  assert.equal(a.view().result?.winner, 2);
+  room.dispose();
+});
+
+test("リセット: 対局中は誰もできず、終局後は席の人だけ。席の人が全員いなければ残った人ができる", () => {
+  const room = quietRoom();
+  const a = connect(room, "a", "あ", "ka");
+  const s = connect(room, "s", "見る人", "ks");
+  room.handle("a", { t: "sit", seat: 0 });
+  room.handle("a", { t: "start", size: 9 });
+  room.handle("s", { t: "reset" });
+  room.handle("a", { t: "reset" });
+  assert.equal(a.view().status, "playing");
+  room.handle("a", { t: "resign" });
+  room.handle("s", { t: "reset" });
+  assert.equal(a.view().status, "ended");
+  room.leave("a");
+  room.handle("s", { t: "reset" });
+  assert.equal(s.view().status, "waiting");
+  room.dispose();
+});
+
+test("席・ピン・着手の値がおかしければ受け付けない", () => {
+  const room = quietRoom();
+  const a = connect(room, "a", "あ", "ka");
+  room.handle("a", { t: "sit", seat: 0.5 });
+  assert.equal(a.view().you.seat, null);
+  room.handle("a", { t: "sit", seat: 0 });
+  room.handle("a", { t: "start", size: 9 });
+  room.handle("a", { t: "pin", point: "x" as unknown as number });
+  room.handle("a", { t: "pin", point: 81 });
+  room.handle("a", { t: "move", point: "4" as unknown as number });
+  assert.deepEqual(a.view().pins, []);
+  assert.equal(a.view().moveCount, 0);
+  room.dispose();
+});

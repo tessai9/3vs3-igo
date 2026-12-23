@@ -6,10 +6,12 @@
 //   消えても、次に誰かが繋いだときに復元して続きから打てる
 // - 対局中の席には、座ったときの token を持つ人しか戻れない(同名での乗っ取りを防ぐ)
 // - 1部屋の接続数・1接続のメッセージ量と大きさに上限を設ける
+// - 誰も操作しないまま ROOM_IDLE_MS たったら全員を切る(つないだままだと無料枠の DO 実行時間を使い続けるため)
 // - 最後の変化から ROOM_TTL_MS たったら、アラームで部屋の保存データを消す
 import { DurableObject } from "cloudflare:workers";
 import { Room, type RoomSnapshot } from "../../src/shared/room.js";
 import { cleanName } from "../../src/shared/names.js";
+import { CLOSE_IDLE, CLOSE_REPLACED } from "../../src/shared/agent.js";
 import type { ClientMsg } from "../../src/shared/protocol.js";
 import type { Ticket } from "./queue.js";
 import type { Env } from "./worker.js";
@@ -24,6 +26,8 @@ interface Init {
 const AUTOSTART_MS = 15_000;
 /** 最後に状態が変わってから、保存データを消すまで */
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+/** 部屋の誰からも操作が無いまま、この時間がたったら全員を切る(1周は最長3分なので、対局中の人は切られない) */
+const ROOM_IDLE_MS = 10 * 60_000;
 /** 1部屋に同時に繋げる数(6席 + 観戦・二重タブの余裕) */
 export const MAX_SOCKETS = 16;
 /** 1接続あたり: この時間窓でこの数を超えたら切断 */
@@ -42,6 +46,8 @@ export class GameRoomDO extends DurableObject<Env> {
   private started = false;
   private lastSaved = "";
   private alarmSetAt = 0;
+  private lastInputAt = 0;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -99,13 +105,15 @@ export class GameRoomDO extends DurableObject<Env> {
     // 同じ token の古い接続が残っていたら閉じる(スマホのWi-Fi⇔4G切替など)
     const prev = this.online.get(token);
     if (prev) {
-      this.sockets.get(prev)?.close(4000, "replaced");
+      this.sockets.get(prev)?.close(CLOSE_REPLACED, "replaced");
       this.drop(prev);
     }
 
     const id = crypto.randomUUID();
     this.online.set(token, id);
     this.sockets.set(id, ws);
+    this.lastInputAt = Date.now();
+    if (!this.idleTimer) this.watchIdle();
     ws.send(JSON.stringify({ t: "session", token, name }));
     // token を key にして入る: 対局中に切断した席へは、同じ token でしか戻れない
     room.join(
@@ -141,6 +149,7 @@ export class GameRoomDO extends DurableObject<Env> {
       if (!msg || typeof msg !== "object" || typeof (msg as { t?: unknown }).t !== "string") return;
       // クイックマッチでは席の移動・リセットはさせない
       if (init.mode === "match" && (msg.t === "sit" || msg.t === "stand" || msg.t === "reset" || msg.t === "start")) return;
+      this.lastInputAt = now;
       room.handle(id, msg);
     });
     const close = () => {
@@ -150,6 +159,21 @@ export class GameRoomDO extends DurableObject<Env> {
     ws.addEventListener("close", close);
     ws.addEventListener("error", close);
     return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  /** 放置された部屋の接続を切る(テストでは IDLE_MS で短くする) */
+  private watchIdle() {
+    const limit = Number(this.env.IDLE_MS) || ROOM_IDLE_MS;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.sockets.size === 0) return;
+      if (Date.now() - this.lastInputAt < limit) return this.watchIdle();
+      for (const [id, ws] of [...this.sockets]) {
+        this.drop(id);
+        ws.close(CLOSE_IDLE, "idle");
+      }
+      this.online.clear();
+    }, Math.max(10, this.lastInputAt + limit - Date.now()));
   }
 
   /** 最後の変化から ROOM_TTL_MS たった部屋は消す(まだ誰か繋いでいれば延長) */
@@ -166,6 +190,7 @@ export class GameRoomDO extends DurableObject<Env> {
       cpuDelayMs: Number(this.env.CPU_DELAY_MS ?? 700),
       moveSeconds: Number(this.env.MOVE_SECONDS ?? 30),
       onChange: () => this.save(),
+      resignVote: this.init?.mode === "match",
     });
   }
 
@@ -187,6 +212,10 @@ export class GameRoomDO extends DurableObject<Env> {
   private drop(id: string) {
     if (!this.sockets.has(id)) return;
     this.sockets.delete(id);
+    if (this.sockets.size === 0 && this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
     this.room?.leave(id);
   }
 

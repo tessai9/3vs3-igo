@@ -2,6 +2,7 @@
 // ブラウザ(教育モード)から届く出来事をためておき、エージェントが MCP の wait_for_event で受け取る。
 // エージェントの発言(say)と着手(play_move)はブラウザへ送る。
 import { AGENT_IDLE_MS, AGENT_SAY_MAX, type AgentCandidate, type HostMsg, type LinkMsg } from "../../src/shared/agent.js";
+import { analysisText, cleanCandidates, eventText, isMove, quoted, situationText, turnText } from "../../src/shared/agent-events.js";
 
 export interface LinkEvent {
   seq: number;
@@ -45,6 +46,10 @@ const SEEN_EVERY_MS = 3_000;
 const TURN_TTL_MS = 50_000;
 /** 渡したのに答えが無い番は、wait_for_event のたびにこの秒数を過ぎたら渡し直す(返事を取りこぼした場合のため) */
 const REDELIVER_AFTER_MS = 3_000;
+/** 質問に添える、最近のやりとりの数 */
+const TALK_MAX = 8;
+/** ブラウザがいないまま、この時間を過ぎたら出来事を待たせずに返す(エージェントが空回りで待ち続けないように) */
+const HOST_GONE_MS = 3 * 60_000;
 
 export class TeacherHub {
   private events: LinkEvent[] = [];
@@ -59,11 +64,14 @@ export class TeacherHub {
   /** analyze の答え待ち */
   private analyses = new Map<number, (text: string | null) => void>();
   private analyzeReq = 0;
+  /** 最近のやりとり(質問に添える) */
+  private talk: string[] = [];
   private lastAgentAt = 0;
   private lastSeenSent = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   situation = "";
   hostConnected = false;
+  private hostGoneAt = 0;
   agentActive = false;
   agentName = "";
 
@@ -76,21 +84,20 @@ export class TeacherHub {
 
   fromHost(m: HostMsg) {
     if (m.t === "situation") {
-      this.situation = String(m.text).slice(0, 4000);
+      this.situation = situationText(m.s);
       return;
     }
     if (m.t === "turn") {
-      const candidates = (Array.isArray(m.candidates) ? m.candidates : [])
-        .slice(0, 8)
-        .filter((c) => c && typeof c.move === "string" && typeof c.winrate === "number");
-      this.push("your_turn", m.text);
+      const candidates = cleanCandidates(m.candidates);
+      if (!candidates.length) return;
+      this.push("your_turn", turnText(m.turn, candidates));
       this.pendingTurn = { req: Number(m.req), teacher: Number(m.teacher) === 1 ? 1 : 0, candidates, at: this.now(), seq: this.seq, deliveredAt: 0 };
       return;
     }
     if (m.t === "analysis") {
       const r = this.analyses.get(Number(m.req));
       this.analyses.delete(Number(m.req));
-      r?.(String(m.text ?? "").slice(0, 6000));
+      r?.(analysisText(m.a).slice(0, 6000));
       return;
     }
     if (m.t === "turn_expired") {
@@ -101,7 +108,17 @@ export class TeacherHub {
       }
       return;
     }
-    if (m.t === "event") this.push(String(m.kind).slice(0, 32), m.text);
+    if (m.t === "event") {
+      const e = eventText(m.ev);
+      if (!e) return;
+      // 質問には、それまでのやりとり(生徒の質問とエージェントの発言)を添える。会話の続きとして答えられるように
+      const ev = m.ev as { kind?: unknown; text?: unknown; move?: unknown };
+      if (e.kind === "question" || e.kind === "move_question") {
+        if (this.talk.length) e.text += `\n最近の会話:\n${this.talk.join("\n")}`;
+        this.addTalk(`生徒: ${e.kind === "question" ? quoted(ev.text, 200) : `「${isMove(ev.move) ? ev.move : "?"} に打ったらどう?」`}`);
+      }
+      this.push(e.kind, e.text);
+    }
   }
 
   /** ブラウザとのつながりが変わった */
@@ -109,11 +126,24 @@ export class TeacherHub {
     this.hostConnected = connected;
     // 繋ぎ直したブラウザに、エージェントの状態を知らせる
     if (connected) this.toHost({ t: "agent", active: this.agentActive, name: this.agentName || undefined });
-    else this.pendingTurn = null;
+    else {
+      this.pendingTurn = null;
+      this.hostGoneAt = this.now();
+    }
   }
 
-  private push(kind: string, text: unknown) {
-    this.events.push({ seq: ++this.seq, kind, text: String(text ?? "").slice(0, 4000) });
+  /** 対局が終わった・放置されたので、エージェントに待つのをやめてもらう */
+  closed(text: string) {
+    this.push("closed", text);
+  }
+
+  /** ブラウザがしばらくいない */
+  get hostGone(): boolean {
+    return !this.hostConnected && this.now() - this.hostGoneAt > HOST_GONE_MS;
+  }
+
+  private push(kind: string, text: string) {
+    this.events.push({ seq: ++this.seq, kind, text: text.slice(0, 4000) });
     if (this.events.length > MAX_EVENTS) this.events.shift();
     for (const w of this.waiters) w();
     this.waiters.clear();
@@ -152,6 +182,7 @@ export class TeacherHub {
    */
   async wait(timeoutMs: number, after?: number): Promise<LinkEvent[]> {
     if (after !== undefined && Number.isFinite(after) && after >= 0 && after < this.cursor) this.cursor = after;
+    if (this.hostGone) timeoutMs = 0;
     // 答えの無い番があるなら、長く待たずにそれを渡し直す
     const turn = this.turnInfo();
     if (turn?.deliveredAt) timeoutMs = Math.min(timeoutMs, Math.max(0, REDELIVER_AFTER_MS - (this.now() - turn.deliveredAt)));
@@ -206,6 +237,7 @@ export class TeacherHub {
     this.recentSays.push({ key, at: now });
     if (this.recentSays.length > 20) this.recentSays.shift();
     this.toHost({ t: "say", teacher: who, text: t });
+    this.addTalk(`あなた: ${t}`);
     return null;
   }
 
@@ -251,6 +283,11 @@ export class TeacherHub {
       this.toHost({ t: "analyze", req, moves: list });
     });
     return text ?? "読み終わりませんでした(生徒の端末が忙しいか、つながりが切れています)。少しあとでもう一度呼んでください。";
+  }
+
+  private addTalk(line: string) {
+    this.talk.push(line.slice(0, 300));
+    if (this.talk.length > TALK_MAX) this.talk.shift();
   }
 
   /** いま答えを待っている先生の番(get_situation 用) */

@@ -35,7 +35,7 @@ npm run e2e
 | `POST /api/rooms` | フレンド部屋を作る。`{code}` を返す |
 | `GET /api/rooms/:roomIdか招待コード/ws?token=&name=` (WebSocket) | 部屋に入る。最初に `{t:"session", token}`、以降は既存の `state` / `error` |
 
-守り: 部屋の状態は Durable Object のストレージに保存(24時間変化が無ければ削除)、IPごとのレート制限(`ratelimits`: 部屋作成10回/分・接続120回/分)、1部屋16接続、1接続10秒60メッセージ・1KBまで、対局中の席は token でしか戻れない。
+守り: 部屋の状態は Durable Object のストレージに保存(24時間変化が無ければ削除)、IPごとのレート制限(`ratelimits`: 部屋作成10回/分・接続120回/分)、1部屋16接続、1接続10秒60メッセージ・1KBまで、対局中の席は token でしか戻れない。10分間だれも操作しない部屋は接続を切る(終了コード 4001。画面に触るとつなぎ直す)。クイックマッチの投了は味方の人の過半数の賛成が要り、リセットは終局後に席の人だけができる。
 
 環境変数(`wrangler.jsonc` の `vars`): `QUEUE_WAIT_MS`(既定20000)、`CPU_DELAY_MS`(700)、`MOVE_SECONDS`(30)
 
@@ -62,4 +62,4 @@ GitHub の Settings → Secrets and variables → Actions に同じ2つを登録
 ## 無料枠について
 
 Workers Free + SQLite 版 Durable Objects で動く(カード登録不要)。WebSocket をつないでいる間は DO が起きたままなので、
-1日あたりの DO 実行時間の無料枠を超えると、その日はエラーになる(課金はされない)。人が増えたら WebSocket Hibernation に移す。
+1日あたりの DO 実行時間の無料枠を超えると、その日はエラーになる(課金はされない)。放置された接続は切っているが、遊んでいる人が多い日や、わざとつなぎ続ける人がいると足りなくなる。人が増えたら WebSocket Hibernation に移す。

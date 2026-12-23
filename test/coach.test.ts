@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Game } from "../src/shared/game.ts";
 import { adviceTalk, areaName, describeMove, explainMove, gradeMove, intentOf, ownershipLoss, placeName, planTalk, summarize, positionNotes, weakGroups, cutPoints, focusTalk, tendencies, isSettled, ownershipCells, consultFacts } from "../src/shared/coach.ts";
+import { phrase } from "../src/shared/agent-events.ts";
 import { Room } from "../src/shared/room.ts";
 import type { RoomView, ServerMsg } from "../src/shared/protocol.ts";
 
@@ -253,11 +254,13 @@ test("相談の材料: 劣勢なら強気、踏み込みの損、戦いが一段
     { move: g.idx(5, 5), winrate: 0.3, visits: 20 }, // 戦いの近く
   ];
   const f = consultFacts(g, own, 0.35, away);
-  assert.match(f[0], /劣勢なので、多少の危険を取ってでも強気に/);
-  assert.match(f[1], /差なし\(最善が踏み込む手\)。踏み込んでも損は小さい/);
-  assert.match(f[2], /一段落.*続けて打つと勝率-5%/);
+  assert.match(f[0].text, /劣勢なので、多少の危険を取ってでも強気に/);
+  assert.match(f[1].text, /差なし\(最善が踏み込む手\)。踏み込んでも損は小さい/);
+  assert.match(f[2].text, /一段落.*続けて打つと勝率-5%/);
   // 最善が戦いの近くなら、まだ続いている
   const near = consultFacts(g, own, 0.7, [away[1], away[0]].map((c, i) => ({ ...c, winrate: i ? 0.6 : 0.7 })));
-  assert.match(near[0], /優勢なので/);
-  assert.match(near[2], /まだ続いている.*手を抜いて別の場所に打つと勝率-10%/);
+  assert.match(near[0].text, /優勢なので/);
+  assert.match(near[2].text, /まだ続いている.*手を抜いて別の場所に打つと勝率-10%/);
+  assert.deepEqual(f.map((x) => x.head), ["形勢", "踏み込み", "戦いの区切り"]);
+  for (const x of [...f, ...near]) assert.equal(phrase(x.text, 300), x.text, x.text);
 });

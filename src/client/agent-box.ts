@@ -26,7 +26,7 @@ export const claudeUrl = (prompt: string) => `https://claude.ai/new?q=${encodeUR
 /** role はエージェントの役割(先生 teach か プレイヤー play) */
 export function agentBoxHtml(a: AgentInfo | null, intro: string, role: "teach" | "play" = "teach"): string {
   const p = `<p>${esc(intro)}</p>`;
-  if (!a || a.state === "off") return `<div class="agent">${p}<button id="agent-link" class="primary">参加コードを作る</button></div>`;
+  if (!a || a.state === "off") return `<div class="agent">${p}<button id="agent-link" class="primary">${a ? `前の参加コード(${esc(a.code)})でつなぎ直す` : "参加コードを作る"}</button></div>`;
   const status =
     a.state === "error" ? `<span class="bad">${esc(a.error)}</span>`
     : a.state === "connecting" ? "つないでいます…"
@@ -48,7 +48,7 @@ export function agentBoxHtml(a: AgentInfo | null, intro: string, role: "teach" |
       <p>ターミナルで実行してから、Claude Code で <code>/mcp__go3v3-teacher__${role}</code>:</p>
       <code>${esc(a.command)}</code><button id="agent-copy">コピー</button>
     </details>
-    <p class="note">参加コードを知っている人はエージェントとしてつなげます。人に見せないでください。</p>
+    <p class="note">参加コードを知っている人はエージェントとしてつなげます。人に見せないでください。見られたときは「コードを作り直す」を押すと、前のコードは使えなくなります。</p>
     <button id="agent-unlink">切断</button> <button id="agent-renew">コードを作り直す</button></div>`;
 }
 
