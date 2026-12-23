@@ -154,4 +154,35 @@ async function quickMatch(names) {
   assert.equal(code1008, 1008);
   console.log("ok 6 - メッセージ制限と名前フィルタ");
 }
+// 7) クイックマッチの投了は味方の過半数の賛成が要る。フレンド部屋の観戦者は対局中にリセットできない
+{
+  const matched = await quickMatch(["一", "二", "三", "四", "五", "六"]);
+  const ps = matched.map((m) => client(`${WS}/api/rooms/${m.roomId}/ws?token=${m.token}`));
+  await Promise.all(ps.map((p) => p.open));
+  await ps[0].waitFor((m) => m.t === "state" && m.room.status === "playing");
+  const [b1, b2] = [0, 1].map((seat) => ps[matched.findIndex((m) => m.seat === seat)]);
+  const w1 = ps[matched.findIndex((m) => m.seat === 3)];
+  b1.send({ t: "resign" });
+  await b2.waitFor((m) => m.t === "state" && m.room.resign?.votes === 1);
+  assert.equal(b2.state.status, "playing");
+  assert.deepEqual(b2.state.resign, { votes: 1, needed: 2, mine: false });
+  assert.equal(w1.state.resign.votes, 0, "相手には見えない");
+  b2.send({ t: "resign" });
+  await w1.waitFor((m) => m.t === "state" && m.room.status === "ended");
+  ps.forEach((p) => p.ws.close());
+
+  const { code } = await (await fetch(`${BASE}/api/rooms`, { method: "POST" })).json();
+  const a = client(`${WS}/api/rooms/${code}/ws?name=a`);
+  const s = client(`${WS}/api/rooms/${code}/ws?name=s`);
+  await Promise.all([a.open, s.open]);
+  a.send({ t: "sit", seat: 0 });
+  a.send({ t: "start", size: 9 });
+  await s.waitFor((m) => m.t === "state" && m.room.status === "playing");
+  s.send({ t: "reset" });
+  await s.waitFor((m) => m.t === "error");
+  assert.equal(a.state.status, "playing");
+  a.ws.close();
+  s.ws.close();
+  console.log("ok 7 - 投了の賛成とリセットの制限");
+}
 process.exit(0);

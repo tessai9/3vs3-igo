@@ -1,7 +1,8 @@
 // 外部AIエージェント(MCP でつないだ Claude Code など)に、盤の席を任せる部分。
 // 教育モードの先生・相手、CPU対戦の空席、友達部屋の空席のどれでも同じ流れで打つ:
 //   KataGo で読む → 最善から勝率8%以内の候補(最大5手)を渡す → エージェントが選ぶ → 時間内に答えが無ければ KataGo の最善
-import { AGENT_AFTER_DELIVERY_MS, AGENT_EXTEND_MAX_MS, AGENT_MOVE_WAIT_MS, boardText, parseCoord, toCoord, type AgentCandidate, type LinkMsg } from "../shared/agent.js";
+import type { GameEvent, Situation, TurnInfo } from "../shared/agent-events.js";
+import { AGENT_AFTER_DELIVERY_MS, AGENT_EXTEND_MAX_MS, AGENT_MOVE_WAIT_MS, parseCoord, toCoord, type AgentCandidate, type LinkMsg } from "../shared/agent.js";
 import { describeMove } from "../shared/coach.js";
 import type { Game } from "../shared/game.js";
 import { search, type Evaluator, type SearchResult } from "../shared/nn.js";
@@ -10,6 +11,9 @@ import type { AgentLink } from "./agent-link.js";
 /** 最善からこれ以上勝率が下がる手は、エージェントに渡さない */
 const MAX_LOSS = 0.08;
 const MAX_CANDIDATES = 5;
+
+/** 番の説明のうち、呼び出し側が決める部分 */
+export type AgentTurn = Omit<TurnInfo, "no" | "seconds">;
 
 export interface AgentAnswer {
   /** null はパス */
@@ -68,23 +72,25 @@ export class AgentSeats {
   }
 
   /** 出来事を知らせる(つながっていなければ何もしない) */
-  event(kind: string, text: string) {
-    if (this.link?.state === "open") this.link.send({ t: "event", kind, text });
+  event(ev: GameEvent) {
+    if (this.link?.state === "open") this.link.send({ t: "event", ev });
   }
 
   /** 今の局面を渡しておく(get_situation と wait_for_event の末尾に付く) */
-  situation(game: Game, head: string) {
+  situation(game: Game, s: Pick<Situation, "learn" | "status" | "turnSeat">) {
     if (this.link?.state !== "open") return;
-    this.link.send({ t: "situation", text: `${head}\n${boardText(game)}` });
+    this.link.send({
+      t: "situation",
+      s: { ...s, size: game.size, board: game.board.join(""), last: game.moves.at(-1)?.point ?? null, no: game.moves.length, captures: [game.captures[1], game.captures[2]] },
+    });
   }
 
-  /** 候補手を渡して選んでもらう。waitMs 以内に答えが無い・打てない手なら null */
   /**
    * 候補手を渡して選んでもらう。waitMs 以内に答えが無い・打てない手なら null。
    * your_turn がエージェントに届くのが遅れたら(通信切れの再接続など)、届いてから AGENT_AFTER_DELIVERY_MS は待つ。
    * ただし maxWaitMs を超えては待たない(友達部屋の持ち時間など)
    */
-  async request(game: Game, text: string, cands: AgentCandidate[], waitMs = AGENT_MOVE_WAIT_MS, teacher = 0, who = "", maxWaitMs = waitMs + AGENT_EXTEND_MAX_MS): Promise<AgentAnswer | null> {
+  async request(game: Game, info: AgentTurn, cands: AgentCandidate[], waitMs = AGENT_MOVE_WAIT_MS, teacher = 0, who = "", maxWaitMs = waitMs + AGENT_EXTEND_MAX_MS): Promise<AgentAnswer | null> {
     const link = this.link;
     if (!link || link.state !== "open" || !this.active || !cands.length) return null;
     const req = ++this.req;
@@ -92,14 +98,14 @@ export class AgentSeats {
     const thinking = { who, since: Date.now(), waitMs, delivered: false };
     this.thinking = thinking;
     this.onStatus();
-    const r = await this.ask(link, req, game, text, cands, waitMs, teacher, maxWaitMs);
+    const r = await this.ask(link, req, game, info, cands, waitMs, teacher, maxWaitMs);
     this.thinking = null;
     this.last = { who, moveNo, by: r ? "agent" : "katago", delivered: thinking.delivered };
     this.onStatus();
     return r;
   }
 
-  private async ask(link: AgentLink, req: number, game: Game, text: string, cands: AgentCandidate[], waitMs: number, teacher: number, maxWaitMs: number): Promise<AgentAnswer | null> {
+  private async ask(link: AgentLink, req: number, game: Game, info: AgentTurn, cands: AgentCandidate[], waitMs: number, teacher: number, maxWaitMs: number): Promise<AgentAnswer | null> {
     const started = Date.now();
     const answer = new Promise<{ move: string; comment?: string } | null>((resolve) => {
       this.waits.set(req, resolve);
@@ -128,7 +134,7 @@ export class AgentSeats {
         }
       });
     });
-    link.send({ t: "turn", req, teacher, text: `${text}\n${Math.max(1, Math.floor(waitMs / 1000) - 1)}秒以内に play_move で1つ選んでください。`, candidates: cands });
+    link.send({ t: "turn", req, teacher, turn: { ...info, no: game.moves.length + 1, seconds: Math.max(1, Math.floor(waitMs / 1000) - 1) }, candidates: cands });
     const r = await answer;
     if (!r) return null;
     const move = parseCoord(game.size, r.move);
@@ -140,7 +146,7 @@ export class AgentSeats {
    * 席の手を選んでもらう(KataGo で読むところから)。
    * 返り値 undefined は「エージェントが打たなかった」(呼び出し側の CPU で打つ)
    */
-  async pick(game: Game, ev: Evaluator, role: string, opts: { waitMs?: number; maxWaitMs?: number; extra?: string; visits?: number; who?: string } = {}): Promise<AgentAnswer | undefined> {
+  async pick(game: Game, ev: Evaluator, role: TurnInfo["role"], opts: { waitMs?: number; maxWaitMs?: number; pins?: TurnInfo["pins"]; visits?: number; who?: string } = {}): Promise<AgentAnswer | undefined> {
     const started = Date.now();
     let a: SearchResult;
     try {
@@ -149,10 +155,9 @@ export class AgentSeats {
       return undefined;
     }
     const cands = candidatesOf(game, a);
-    const text = `${role}の番です(${game.moves.length + 1}手目)。${opts.extra ?? ""}\nKataGo の候補手(上から読みの多い順、勝率は打つ側から見た値):\n${candidateLines(game, cands)}`;
     const waitMs = (opts.waitMs ?? AGENT_MOVE_WAIT_MS) - (Date.now() - started);
     const maxWaitMs = (opts.maxWaitMs ?? (opts.waitMs ?? AGENT_MOVE_WAIT_MS) + AGENT_EXTEND_MAX_MS) - (Date.now() - started);
-    const r = await this.request(game, text, cands, waitMs, 0, opts.who ?? "", maxWaitMs);
+    const r = await this.request(game, { role, pins: opts.pins }, cands, waitMs, 0, opts.who ?? "", maxWaitMs);
     if (r) return r;
     // 時間切れ: KataGo の最善で打つ
     return { move: a.candidates.length ? a.candidates[0].move : a.move, comment: "" };
@@ -215,16 +220,10 @@ export function candidatesOf(game: Game, a: SearchResult): AgentCandidate[] {
     if (out.length >= MAX_CANDIDATES) break;
   }
   if (!out.length) out.push({ move: toCoord(game.size, best), winrate: bestWin });
+  // 狙いの言葉を添える
+  for (const c of out) {
+    const p = parseCoord(game.size, c.move);
+    c.why = p === undefined ? [] : describeMove(game, p);
+  }
   return out;
-}
-
-/** 候補手を、狙いの言葉つきの行にする */
-export function candidateLines(game: Game, cands: AgentCandidate[]): string {
-  return cands
-    .map((c) => {
-      const p = parseCoord(game.size, c.move);
-      const why = p === undefined ? "" : describeMove(game, p).join("、");
-      return `- ${c.move}: 勝率${Math.round(c.winrate * 100)}%${why ? `(${why})` : ""}`;
-    })
-    .join("\n");
 }

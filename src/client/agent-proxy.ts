@@ -4,7 +4,7 @@
 import { BLACK, Game, WHITE } from "../shared/game.js";
 import type { RoomView, ServerMsg } from "../shared/protocol.js";
 import { MOVE_SECONDS } from "../shared/protocol.js";
-import { AGENT_MOVE_WAIT_MS, toCoord } from "../shared/agent.js";
+import { AGENT_MOVE_WAIT_MS, CLOSE_IDLE, CLOSE_REPLACED, toCoord } from "../shared/agent.js";
 import type { AgentSeats } from "./agent-seats.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
 import { WS_ORIGIN } from "./config.js";
@@ -61,10 +61,11 @@ export class AgentProxy {
       if (m.t === "session") this.token = m.token;
       if (m.t === "state") this.onState(m.room);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws || this.closed) return;
       this.ws = null;
-      if (this.retry > 5) return this.onGone();
+      // 放置で切られたら、つなぎ直さない(部屋を起こし続けないように)
+      if (this.retry > 5 || e.code === CLOSE_IDLE || e.code === CLOSE_REPLACED) return this.onGone();
       setTimeout(() => !this.closed && this.connect(), Math.min(10_000, 1000 * 2 ** this.retry++));
     };
   }
@@ -88,16 +89,16 @@ export class AgentProxy {
     // 送るまでの余裕を見て、持ち時間より5秒早く決める
     const waitMs = Math.min(AGENT_MOVE_WAIT_MS, left - 5000);
     const mine = v.seats[this.seat].color;
-    const pins = v.pins.map((p) => `${toCoord(v.size, p.point)}(${p.by})`).join("、");
-    const team = v.seats.filter((s) => s.color === mine).map((s) => s.name).join("・");
+    const pins = v.pins.map((p) => ({ point: toCoord(v.size, p.point), by: p.by }));
+    const allies = v.seats.map((s, seat) => ({ seat, name: s.name, color: s.color, you: seat === this.seat })).filter((s) => s.color === mine);
     let point: number | null | undefined;
     try {
       const ev = await loadEvaluator(AI_LEVELS.b10.model!);
-      const r = await this.agent.pick(game, ev, `${seatTag(v, this.seat)}(あなたの席。味方: ${team})`, {
+      const r = await this.agent.pick(game, ev, { k: "seat", seat: this.seat, allies, foes: [] }, {
         waitMs,
         // 届くのが遅れても、持ち時間の5秒前を超えては待たない
         maxWaitMs: left - 5000,
-        extra: pins ? `味方のピン: ${pins}。` : "",
+        pins,
         who: seatTag(v, this.seat),
       });
       if (r) point = r.move;

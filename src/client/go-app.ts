@@ -18,10 +18,11 @@ import { AgentLink } from "./agent-link.js";
 import { AgentSeats } from "./agent-seats.js";
 import { AgentProxy, gameFromView, seatTag } from "./agent-proxy.js";
 import { AGENT_BOX_CSS, agentBoxHtml, wireAgentBox, type AgentBoxEvent, type AgentInfo } from "./agent-box.js";
-import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
+import { CLOSE_IDLE, stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
 import { loadEvaluator } from "./nn-cpu.js";
 import { FinishOffer } from "./finish-offer.js";
 import type { Game } from "../shared/game.js";
+import type { SeatName, TurnInfo } from "../shared/agent-events.js";
 
 /** サーバーなし(GitHub Pages など)ではブラウザ内で部屋を動かし、CPUと対局する */
 const params = new URLSearchParams(location.search);
@@ -66,6 +67,8 @@ export class GoApp extends HTMLElement {
   private failures = 0;
   /** 続けて切断された回数(再接続の間隔を延ばすため) */
   private retries = 0;
+  /** 放置で切られた(画面に触るまでつなぎ直さない) */
+  private idleClosed = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private size = 9;
   private lastTurnSeat = -1;
@@ -155,6 +158,11 @@ export class GoApp extends HTMLElement {
     };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
+    // 放置で切られたあと、画面に触ったらつなぎ直す
+    window.addEventListener("pointerdown", () => {
+      if (this.idleClosed) wake();
+      this.agent.link?.wake();
+    });
   }
 
   private $(sel: string) {
@@ -285,6 +293,7 @@ export class GoApp extends HTMLElement {
     if (!conn) return;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.idleClosed = false;
     const ws = new WebSocket(this.wsUrl(conn));
     this.ws = ws;
     let opened = false;
@@ -301,6 +310,12 @@ export class GoApp extends HTMLElement {
       this.ws = null;
       if (ev.code === 4000) {
         this.$("#conn").textContent = "別のタブで開かれたので切断しました";
+        this.$("#conn").className = "conn";
+        return;
+      }
+      if (ev.code === CLOSE_IDLE) {
+        this.idleClosed = true;
+        this.$("#conn").textContent = "しばらく操作が無かったので切断しました。画面を押すと戻ります";
         this.$("#conn").className = "conn";
         return;
       }
@@ -358,7 +373,7 @@ export class GoApp extends HTMLElement {
     if (this.agent.plays(seat)) {
       try {
         const model = AI_LEVELS[ai.level].model ?? AI_LEVELS.b6.model!;
-        const r = await this.agent.pick(g, await loadEvaluator(model), this.roleText(seat), { who: this.room ? seatTag(this.room, seat) : "" });
+        const r = await this.agent.pick(g, await loadEvaluator(model), this.agentRole(seat), { who: this.room ? seatTag(this.room, seat) : "" });
         if (r) return r.move;
       } catch {}
     }
@@ -366,12 +381,17 @@ export class GoApp extends HTMLElement {
   }
 
   /** エージェントに伝える「どの席を打つか」 */
-  private roleText(seat: number): string {
+  private agentRole(seat: number): TurnInfo["role"] {
     const r = this.room;
-    if (!r) return `席${seat + 1}`;
+    if (!r) return { k: "seat", seat, allies: [], foes: [] };
     const mine = r.seats[seat].color;
-    const names = (c: number) => r.seats.map((s, i) => ({ s, i })).filter(({ s }) => s.color === c).map(({ s, i }) => `${seatTag(r, i)} ${this.agent.seats.has(i) ? "あなた(エージェント)" : s.name}`).join("・");
-    return `${seatTag(r, seat)}(あなたの席。味方: ${names(mine)} / 相手: ${names(mine === 1 ? 2 : 1)})`;
+    const side = (own: boolean) => this.seatNames(r).filter((s) => (r.seats[s.seat].color === mine) === own);
+    return { k: "seat", seat, allies: side(true), foes: side(false) };
+  }
+
+  /** 席と名前の一覧(エージェントに伝える形) */
+  private seatNames(r: RoomView): SeatName[] {
+    return r.seats.map((s, seat) => ({ seat, name: s.name, cpu: s.kind === "cpu", you: this.agent.seats.has(seat) }));
   }
 
   // ---- 外部AIエージェント ----
@@ -393,10 +413,11 @@ export class GoApp extends HTMLElement {
 
   /** エージェントのリンクにつなぐ(前に作ったものがあれば使う。renew なら作り直す) */
   private async linkAgent(renew: boolean) {
-    let id = AgentLink.saved();
-    if (!id || renew) id = await AgentLink.create();
+    const old = AgentLink.saved();
+    const cred = old && !renew ? old : await AgentLink.create();
     this.agent.link?.close();
-    const link = new AgentLink(id);
+    if (old && renew) void AgentLink.revoke(old).then((ok) => ok || this.toast("前の参加コードを無効にできませんでした。時間をおいて、もう一度作り直してください"));
+    const link = new AgentLink(cred);
     this.agent.link = link;
     let wasOpen = false;
     link.onChange = () => {
@@ -525,26 +546,19 @@ export class GoApp extends HTMLElement {
       return;
     }
     const prev = this.narrated;
-    const seatsText = r.seats.map((s, i) => `${seatTag(r, i)} ${this.agent.seats.has(i) ? "あなた(エージェント)" : s.name}${s.kind === "cpu" ? "(CPU)" : ""}`).join("、");
     if (r.status === "playing" && prev.status !== "playing") {
-      this.agent.event(
-        "game_start",
-        `${r.size}路・コミ7目で対局が始まりました。黒1→白1→黒2→白2→黒3→白3 の順に交代で打ちます(一手${this.localRoom ? "の持ち時間なし" : "30秒"})。席: ${seatsText}。` +
-          `あなたが打つ席: ${[...this.agent.seats].map((i) => seatTag(r, i)).join("・")}。味方との相談は盤上のピンだけです。`,
-      );
+      this.agent.event({ kind: "game_start", mode: "play", size: r.size, timed: !this.localRoom, seats: this.seatNames(r) });
     }
     if (r.status === "playing" && r.moveCount > prev.moveCount && r.lastMove) {
       const lm = r.lastMove;
-      this.agent.event("move", `${r.moveCount}手目 ${seatTag(r, lm.seat)} ${this.agent.seats.has(lm.seat) ? "あなた" : r.seats[lm.seat].name}: ${toCoord(r.size, lm.point)}`);
+      this.agent.event({ kind: "move", no: r.moveCount, seat: this.seatNames(r)[lm.seat], move: toCoord(r.size, lm.point) });
     }
     if (r.status === "ended" && prev.status === "playing" && r.result) {
       const res = r.result;
-      const text = res.reason === "resign" ? `${res.winner === 1 ? "黒" : "白"}の中押し勝ち` : `黒${res.black} 白${res.white}+コミ${res.komi} で${res.winner === 1 ? "黒" : "白"}の勝ち`;
-      this.agent.event("game_end", `終局しました: ${text}(${r.moveCount}手)。座標を使って振り返ってかまいません。`);
+      this.agent.event({ kind: "game_end", moves: r.moveCount, result: { reason: res.reason, winner: res.winner, black: res.black, white: res.white, komi: res.komi } });
     }
     if (r.moveCount !== prev.moveCount || r.status !== prev.status) {
-      const turn = r.status === "playing" ? `次は${seatTag(r, r.turnSeat)}の番` : r.status === "ended" ? "終局" : "対局前";
-      this.agent.situation(gameFromView(r), `${r.moveCount}手まで(${turn})。アゲハマ 黒${r.captures.black} 白${r.captures.white}。X=黒 O=白`);
+      this.agent.situation(gameFromView(r), { learn: false, status: r.status, turnSeat: r.turnSeat });
     }
     this.narrated = { status: r.status, moveCount: r.moveCount };
   }
@@ -717,6 +731,7 @@ export class GoApp extends HTMLElement {
       msg = mine
         ? `<b class="you">あなたの番です</b>`
         : `${seatLabel(r, r.turnSeat, this.agent.seats)} の番` + (r.you.seat !== null ? `<span class="hint">盤をタップすると味方にピンで合図できます</span>` : "");
+      if (r.resign?.votes) msg += `<span class="hint">🏳 投了に賛成 ${r.resign.votes}/${r.resign.needed}人${r.resign.mine ? "(あなたも賛成中)" : "。賛成なら「投了に賛成」を押してください"}</span>`;
     } else if (r.result) {
       const w = r.result.winner === 1 ? "黒" : "白";
       msg =
@@ -829,7 +844,7 @@ export class GoApp extends HTMLElement {
         ${learn ? "" : `<button id="pin" class="${this.pinMode ? "on" : ""}" ${mine ? "" : "disabled"}>📍 ピンを置く</button>`}
         ${learn ? `<button id="ask" ${mine && learn.aiState === "ready" ? "" : "disabled"}>💬 先生に聞く</button>` : ""}
         ${learn?.canFinish || this.finishOffer?.canFinish ? `<button id="finish" class="primary" ${mine && (learn || this.finishOffer?.ready) ? "" : "disabled"} title="KataGo の判定(死に石の判定込み)で数えて終局します">🏁 終局して数える</button>` : ""}
-        <button id="resign" class="danger">投了</button>`;
+        <button id="resign" class="danger">${r.resign?.mine ? "投了の賛成を取り消す" : r.resign?.votes ? "投了に賛成" : r.resign && r.resign.needed > 1 ? "投了を提案" : "投了"}</button>`;
       const ask = c.querySelector("#ask") as HTMLElement | null;
       if (ask && learn) ask.onclick = () => void learn.hint();
       (c.querySelector("#pass") as HTMLElement).onclick = () => this.send({ t: "pass" });
@@ -843,7 +858,7 @@ export class GoApp extends HTMLElement {
       if (fin) fin.onclick = () => (learn ? void learn.finishNow() : this.finishOffer?.finish());
       (c.querySelector("#resign") as HTMLElement).onclick = () => {
         const b = c.querySelector("#resign") as HTMLElement;
-        if (b.dataset.armed) this.send({ t: "resign" });
+        if (b.dataset.armed || r.resign?.mine) this.send({ t: "resign" });
         else {
           b.dataset.armed = "1";
           b.textContent = "本当に投了?";
@@ -857,6 +872,8 @@ export class GoApp extends HTMLElement {
         this.showLobby();
         (this.$("#lobby") as GoLobby).quickMatch();
       };
+    } else if (r.you.seat === null && r.seats.some((s) => s.online)) {
+      c.innerHTML = `<span class="sub">席の人が「もう一局」を押すと、席に座れるようになります。</span>${leave}${sgfBtn}`;
     } else {
       c.innerHTML = `${leave}${sgfBtn}<button id="again" class="primary">${learn ? "もう一局" : "もう一局(席を選び直す)"}</button>`;
       (c.querySelector("#again") as HTMLElement).onclick = () => this.send({ t: "reset" });
