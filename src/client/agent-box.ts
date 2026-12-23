@@ -48,6 +48,7 @@ export function agentBoxHtml(a: AgentInfo | null, intro: string, role: "teach" |
       <p>ターミナルで実行してから、Claude Code で <code>/mcp__go3v3-teacher__${role}</code>:</p>
       <code>${esc(a.command)}</code><button id="agent-copy">コピー</button>
     </details>
+    <p class="warn">⚠️ エージェントの利用は自己責任でお願いします。<b>他の人の参加コードに、自分のエージェントを参加させないでください</b>(相手の書いた指示に従ってしまうことがあります)。メールや予定表などのツールは、外しておくと安心です。</p>
     <p class="note">参加コードを知っている人はエージェントとしてつなげます。人に見せないでください。見られたときは「コードを作り直す」を押すと、前のコードは使えなくなります。</p>
     <button id="agent-unlink">切断</button> <button id="agent-renew">コードを作り直す</button></div>`;
 }
@@ -81,7 +82,7 @@ export const AGENT_BOX_CSS = `
 .agent { font-size:12px; margin-top:8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
 .agent p { margin:0 0 6px; } .agent ol { margin:4px 0 6px; padding-left:18px; } .agent li { margin-bottom:8px; display:list-item; }
 .agent code { display:block; word-break:break-all; background:var(--chip); padding:4px 6px; border-radius:4px; margin:2px 0; font-size:11px; }
-.agent .note { display:block; color:var(--sub); font-size:11px; margin-top:2px; } .agent .bad { color:var(--danger); }
+.agent .note { display:block; color:var(--sub); font-size:11px; margin-top:2px; } .agent .warn { padding:6px 8px; border-radius:6px; background:var(--chip); } .agent .bad { color:var(--danger); }
 .agent .code { font-size:13px; } .agent .code b { font-size:20px; letter-spacing:2px; margin-left:6px; font-family:ui-monospace,monospace; }
 .agent .btns { display:flex; gap:6px; flex-wrap:wrap; margin:4px 0; }
 .agent .btn { display:inline-block; font-size:12px; padding:4px 10px; border-radius:6px; text-decoration:none; border:1px solid var(--line); }

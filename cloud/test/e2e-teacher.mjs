@@ -71,6 +71,7 @@ assert.ok(stools.tools.every((t) => t.inputSchema.required.includes("code")));
 const code = `${id.slice(0, 4)}-${id.slice(4)}`.toLowerCase();
 const joined = await rpc(shared, "tools/call", { name: "join", arguments: { code } });
 assert.match(joined.content[0].text, /参加しました/);
+assert.match(joined.content[0].text, /go3v3 以外のツール/);
 const said2 = await rpc(shared, "tools/call", { name: "say", arguments: { code, text: "スマホからこんにちは" } });
 assert.equal(said2.isError, undefined);
 await waitMsg((m) => m.t === "say" && m.text === "スマホからこんにちは");
