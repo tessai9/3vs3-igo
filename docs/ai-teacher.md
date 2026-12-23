@@ -41,7 +41,7 @@ Claude Code などの外部AIエージェントを MCP でつなぎ、盤の席�
                                     ↑ 共通の入口 /mcp が、ツールの code を見てリンクへ回す
 ```
 
-- `src/shared/agent.ts`: 座標・盤の文字表示・座標の伏せ字・メッセージの型
+- `src/shared/agent.ts`: 座標(エージェントとは D4、画面では「四の六」のような漢数字)・盤の文字表示・座標の伏せ字・メッセージの型
 - `src/shared/agent-events.ts`: 出来事の形と、エージェントに見せる文
 - `src/client/agent-link.ts`: ブラウザと中継のつながり
 - `src/client/agent-seats.ts`: 席をエージェントに任せる共通部分(KataGo で読む → 候補を渡す → 待つ)

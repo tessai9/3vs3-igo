@@ -7,7 +7,7 @@ import { adviceTalk, areaName, consultFacts, describeMove, placeName, explainMov
 import { Room } from "../shared/room.js";
 import type { ServerMsg } from "../shared/protocol.js";
 import { AI_LEVELS, loadEvaluator } from "./nn-cpu.js";
-import { stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
+import { kanjiCoords, stripCoords, toCoord, type LinkMsg } from "../shared/agent.js";
 import type { QuestionCtx, StudentNote } from "../shared/agent-events.js";
 import { AgentSeats, candidatesOf } from "./agent-seats.js";
 
@@ -201,8 +201,8 @@ export class LearnSession {
   /** 中継からのメッセージ(着手の答えは AgentSeats が受ける) */
   onAgent(m: LinkMsg) {
     if (m.t === "say") {
-      const playing = this.room.snapshot().status === "playing";
-      this.say(m.teacher === 1 ? 1 : 0, playing ? stripCoords(m.text) : m.text, { ai: true });
+      const { status, size } = this.room.snapshot();
+      this.say(m.teacher === 1 ? 1 : 0, status === "playing" ? stripCoords(m.text) : kanjiCoords(size, m.text), { ai: true });
       // 終局後にエージェントが話したら、反省会はエージェントが担当したことにする
       if (this.reviewBy === "agent-wait") {
         this.reviewBy = "agent";

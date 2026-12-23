@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Game } from "../src/shared/game.ts";
-import { boardText, parseCoord, stripCoords, toCoord } from "../src/shared/agent.ts";
+import { boardText, kanjiCoords, parseCoord, stripCoords, toCoord } from "../src/shared/agent.ts";
 
 test("座標は I を飛ばし、行は下から数える", () => {
   assert.equal(toCoord(9, 0), "A9");
@@ -29,6 +29,17 @@ test("対局中のチャットから座標を伏せる", () => {
   assert.equal(stripCoords("3-4の小目"), "ここの小目");
   assert.equal(stripCoords("右上を広げます"), "右上を広げます");
   assert.equal(stripCoords("KataGoで勝率60%"), "KataGoで勝率60%");
+  assert.equal(stripCoords("三の五に打ちましょう"), "ここに打ちましょう");
+  assert.equal(stripCoords("十六の十七か3の四です"), "ここかここです");
+  for (const s of ["唯一の一手です", "一の一手", "第一の三子", "二の十二手"]) assert.equal(stripCoords(s), s);
+});
+
+test("終局後のチャットの座標を、左から・上からの漢数字に直す", () => {
+  assert.equal(kanjiCoords(9, "J3よりC5でした"), "九の七より三の五でした");
+  assert.equal(kanjiCoords(9, "A9とE5"), "一の一と五の五");
+  assert.equal(kanjiCoords(19, "K10、Q16、T1"), "十の十、十六の四、十九の十九");
+  assert.equal(kanjiCoords(9, "K3とD10はそのまま"), "K3とD10はそのまま");
+  assert.equal(kanjiCoords(9, "KataGoの勝率60%、AI3人"), "KataGoの勝率60%、AI3人");
 });
 
 test("エージェントに渡す候補: 最善から8%以内・最大5手、最善は必ず入る", async () => {
