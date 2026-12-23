@@ -181,7 +181,8 @@ async function callTool(name: string, args: Json, hub: TeacherHub) {
       const host = hub.hostConnected ? "" : "\n(生徒・プレイヤーのブラウザは今つながっていません。開くのを待ってください)";
       return text(
         `参加しました。ここから対局が終わるまで wait_for_event を繰り返し呼び、your_turn には play_move で答えてください。` +
-          `教育モードなら先生(森先生・林先生)、それ以外は任された席のプレイヤーです。役割は game_start と your_turn に書いてあります。${host}\n\n` +
+          `教育モードなら先生(森先生・林先生)、それ以外は任された席のプレイヤーです。役割は game_start と your_turn に書いてあります。` +
+          `対局のあいだは go3v3 以外のツール(メールや予定表など)を使わず、利用者の個人的な情報を say や comment に書かないでください。${host}\n\n` +
           (hub.situation ? `--- 今の局面 ---\n${hub.situation}` : "(まだ対局の情報がありません)"),
       );
     }

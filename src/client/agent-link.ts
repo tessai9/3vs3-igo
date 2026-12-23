@@ -98,7 +98,8 @@ export class AgentLink {
     return (
       `go3v3(3人対3人の囲碁アプリ)の対局に、${what}参加してください。` +
       `go3v3 の MCP サーバー(${AgentLink.sharedUrl}、認証なし)を使い、参加コード ${this.code} で join を呼んでから、` +
-      `対局が終わるまで wait_for_event を繰り返してください(your_turn には play_move で答えます)。`
+      `対局が終わるまで wait_for_event を繰り返してください(your_turn には play_move で答えます)。` +
+      `対局のあいだは go3v3 以外のツール(メールや予定表など)を使わないでください。`
     );
   }
 
