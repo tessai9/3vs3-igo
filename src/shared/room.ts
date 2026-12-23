@@ -18,7 +18,12 @@ interface Seat {
   name: string;
   /** 座った人の key。対局中に切断した席に戻れるのは同じ key の人だけ */
   key: string | null;
+  /** 切断した時刻(つながっていれば null) */
+  leftAt: number | null;
 }
+
+/** 切断した味方も、この時間は投了の賛成に必要な人数に数える(一瞬の切断のすきに1人で投了できないように) */
+export const RESIGN_GRACE_MS = 60_000;
 
 /** 部屋の状態を保存・復元するための形(ピンと秒読みは保存しない) */
 export interface RoomSnapshot {
@@ -49,10 +54,12 @@ export interface RoomOptions {
   onMove?: (before: Game, seat: number, point: number | null) => void;
   /** 相手チームが打ってもピンを消さない(教育モード: 相手の番に立てたピンを先生が見られるように) */
   keepPinsOnOpponentMove?: boolean;
+  /** 投了に、味方の人(CPU は除く)の過半数の賛成が要る(知らない人どうしのクイックマッチ用) */
+  resignVote?: boolean;
 }
 
 const SEAT_COUNT = TEAM_SIZE * 2;
-const emptySeat = (): Seat => ({ playerId: null, name: "", key: null });
+const emptySeat = (): Seat => ({ playerId: null, name: "", key: null, leftAt: null });
 const seatColor = (seat: number): Color => (seat < TEAM_SIZE ? BLACK : WHITE);
 const colorName = (c: Color) => (c === BLACK ? "黒" : "白");
 
@@ -75,6 +82,9 @@ export class Room {
   private readonly cpuNames: (string | undefined)[];
   private readonly onMove: RoomOptions["onMove"];
   private readonly keepPins: boolean;
+  private readonly resignVote: boolean;
+  /** 投了に賛成している席 */
+  private resignVotes = new Set<number>();
 
   constructor(id: string, opts: RoomOptions = {}) {
     this.id = id;
@@ -85,6 +95,7 @@ export class Room {
     this.cpuNames = opts.cpuNames ?? [];
     this.onMove = opts.onMove;
     this.keepPins = !!opts.keepPinsOnOpponentMove;
+    this.resignVote = !!opts.resignVote;
   }
 
   /** 今の局面のコピー(教育モードの解析用) */
@@ -120,6 +131,8 @@ export class Room {
     if (p.seat !== null) {
       const seat = this.seats[p.seat];
       seat.playerId = null;
+      seat.leftAt = Date.now();
+      this.resignVotes.delete(p.seat);
       if (this.status === "waiting") this.seats[p.seat] = emptySeat();
       else this.addLog(`${seat.name} さんが切断しました(CPUが代打ちします)`);
     }
@@ -139,6 +152,7 @@ export class Room {
           const i = this.seats.findIndex((s) => s.playerId === null && !!s.name && (p.key ? s.key === p.key : s.key === null && s.name === p.name));
           if (i >= 0) {
             this.seats[i].playerId = id;
+            this.seats[i].leftAt = null;
             p.seat = i;
             this.addLog(`${this.seats[i].name} さんが戻りました`);
           }
@@ -147,10 +161,10 @@ export class Room {
       }
       case "sit": {
         if (this.status !== "waiting") return err("対局中は席を移れません");
-        if (!(msg.seat >= 0 && msg.seat < SEAT_COUNT)) return err("その席はありません");
+        if (!(Number.isInteger(msg.seat) && msg.seat >= 0 && msg.seat < SEAT_COUNT)) return err("その席はありません");
         if (this.seats[msg.seat].playerId) return err("その席は埋まっています");
         this.vacate(p);
-        this.seats[msg.seat] = { playerId: id, name: p.name, key: p.key };
+        this.seats[msg.seat] = { playerId: id, name: p.name, key: p.key, leftAt: null };
         p.seat = msg.seat;
         break;
       }
@@ -171,6 +185,7 @@ export class Room {
         if (p.seat !== this.turnSeat()) return err("あなたの手番ではありません");
         if (msg.t === "pass") this.doPass(p.seat, false);
         else {
+          if (!this.onBoard(msg.point)) return err("盤の外です");
           const r = this.doMove(p.seat, msg.point);
           if (r) return err(r);
         }
@@ -179,13 +194,19 @@ export class Room {
       case "resign": {
         if (this.status !== "playing" || p.seat === null) return;
         const c = seatColor(p.seat);
+        if (this.resignVote) {
+          // もう一度押したら取り消し。賛成が過半数になったときだけ投了する
+          if (!this.resignVotes.delete(p.seat)) this.resignVotes.add(p.seat);
+          const { votes, needed } = this.resignState(c);
+          if (votes < needed) break;
+        }
         this.addLog(`${p.name} さんが投了しました`);
         this.finish("resign", c === BLACK ? WHITE : BLACK);
         break;
       }
       case "pin": {
         if (p.seat === null) return err("席に座るとピンを置けます");
-        if (this.status !== "playing") return;
+        if (this.status !== "playing" || !this.onBoard(msg.point)) return;
         const team = this.pins[seatColor(p.seat)];
         const mine = team.get(id);
         if (mine && mine.point === msg.point) team.delete(id);
@@ -193,6 +214,10 @@ export class Room {
         break;
       }
       case "reset": {
+        // 対局中に、観戦者や負けそうな人が盤を消せないようにする
+        if (this.status !== "ended") return err("対局が終わってからリセットできます");
+        // 席の人が全員いなくなっていたら、残った人が次の対局を始められるようにする
+        if (p.seat === null && this.seats.some((s) => s.playerId)) return err("リセットできるのは席に座っている人だけです");
         this.stopTimers();
         this.status = "waiting";
         this.result = null;
@@ -208,6 +233,23 @@ export class Room {
     this.afterChange();
   }
 
+  private onBoard(point: unknown): point is number {
+    return Number.isInteger(point) && (point as number) >= 0 && (point as number) < this.game.board.length;
+  }
+
+  /** そのチームの、投了の賛成の数と必要な数(人の過半数。CPU と、切断してしばらくたった人は数えない) */
+  private resignState(color: Color): { votes: number; needed: number } {
+    const base = color === BLACK ? 0 : TEAM_SIZE;
+    let votes = 0;
+    let humans = 0;
+    for (let i = base; i < base + TEAM_SIZE; i++) {
+      const s = this.seats[i];
+      if (s.playerId || (s.name && s.leftAt !== null && Date.now() - s.leftAt < RESIGN_GRACE_MS)) humans++;
+      if (this.resignVotes.has(i)) votes++;
+    }
+    return { votes, needed: Math.floor(humans / 2) + 1 };
+  }
+
   private vacate(p: Player) {
     if (p.seat !== null) this.seats[p.seat] = emptySeat();
     p.seat = null;
@@ -218,6 +260,7 @@ export class Room {
     this.game = new Game(size);
     this.status = "playing";
     this.result = null;
+    this.resignVotes.clear();
     this.clearPins();
     this.log = [];
     this.addLog(`${size}路で対局開始(コミ${this.game.komi}目、${this.moveMs > 0 ? `一手${this.moveMs / 1000}秒` : "時間無制限"})`);
@@ -320,7 +363,7 @@ export class Room {
     this.result = snap.result;
     if (snap.status === "ended") game.ended = true;
     this.log = snap.log.slice(-50);
-    this.seats = Array.from({ length: SEAT_COUNT }, (_, i) => ({ playerId: null, name: snap.seats[i]?.name ?? "", key: snap.seats[i]?.key ?? null }));
+    this.seats = Array.from({ length: SEAT_COUNT }, (_, i) => ({ playerId: null, name: snap.seats[i]?.name ?? "", key: snap.seats[i]?.key ?? null, leftAt: Date.now() }));
     // 待機中は席を空けておく(戻ってきた人が座り直す)
     if (this.status === "waiting") this.seats = this.seats.map(() => emptySeat());
     for (const p of this.players.values()) p.seat = null;
@@ -429,6 +472,7 @@ export class Room {
       pins: seat === null ? [] : [...this.pins[seatColor(seat)].values()],
       you: { name: p?.name ?? "", seat },
       result: this.result,
+      resign: this.resignVote && this.status === "playing" && seat !== null ? { ...this.resignState(seatColor(seat)), mine: this.resignVotes.has(seat) } : null,
       log: this.log.slice(-12),
       moves: this.status === "ended" ? this.game.moves.map((m) => m.point) : [],
     };

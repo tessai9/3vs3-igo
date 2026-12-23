@@ -42,6 +42,8 @@ export interface RoomView {
     ownership: Cell[];
     reason: "pass" | "resign";
   };
+  /** 投了に味方の賛成が要る部屋(クイックマッチ)で、自分のチームの賛成の数。それ以外は null */
+  resign: null | { votes: number; needed: number; mine: boolean };
   log: string[];
   /** 終局後だけ全手順が入る(棋譜の保存用、パスは null)。対局中は空 */
   moves?: (number | null)[];
@@ -54,6 +56,7 @@ export type ClientMsg =
   | { t: "start"; size: number }
   | { t: "move"; point: number }
   | { t: "pass" }
+  /** 投了する。味方の賛成が要る部屋では、賛成する・取り消すの切り替え */
   | { t: "resign" }
   | { t: "pin"; point: number }
   | { t: "reset" };

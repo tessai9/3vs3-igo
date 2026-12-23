@@ -3,7 +3,8 @@
 //   POST /api/rooms                フレンド部屋を作り、招待コードを返す
 //   GET  /api/rooms/:id/ws?name=&token=   (WebSocket) 対局部屋に入る
 //   POST /api/teacher              教育モードに外部AIエージェントを先生として招くリンクを作る
-//   GET  /api/teacher/:id/ws       (WebSocket) 教育モードのブラウザがリンクにつなぐ
+//   GET  /api/teacher/:id/ws?key=  (WebSocket) 教育モードのブラウザがリンクにつなぐ(key は作った人だけが持つ)
+//   POST /api/teacher/:id/revoke   参加コードを無効にする(本文に key)
 //   POST /api/teacher/:id/mcp      エージェントの MCP(Streamable HTTP、Claude Code 用。リンクごとの URL)
 //   POST /mcp                      エージェントの MCP の共通の入口(スマホの Claude アプリ・Meta Muse 用。参加コードで対局を選ぶ)
 // どの入口も、IPごとのレート制限(Workers Rate Limiting、無料プランで使える)をかける。
@@ -24,6 +25,8 @@ export interface Env {
   QUEUE_WAIT_MS?: string;
   CPU_DELAY_MS?: string;
   MOVE_SECONDS?: string;
+  /** 放置とみなす時間(ms)。テストで短くするときだけ使う */
+  IDLE_MS?: string;
   /** 部屋を作る回数の制限(IPごと) */
   CREATE_LIMITER?: RateLimit;
   /** WebSocket 接続の回数の制限(IPごと) */
@@ -76,18 +79,22 @@ export default {
       for (let i = 0; i < 3; i++) {
         const id = joinCode();
         const r = await env.TEACHER.get(env.TEACHER.idFromName(id)).fetch("https://link/init", { method: "POST" });
-        if (r.ok) return json({ id });
+        if (r.ok) return json({ id, ...((await r.json()) as { key: string }) });
       }
       return json({ error: "could not create a link" }, 503);
     }
-    // 旧形式の20文字の id(Claude Code に登録済みのもの)と、8文字の参加コードのどちらでも入れる
-    const t = url.pathname.match(/^\/api\/teacher\/([a-z0-9]{20}|[A-Za-z0-9-]{8,9})\/(ws|mcp)$/);
+    const t = url.pathname.match(/^\/api\/teacher\/([A-Za-z0-9-]{8,9})\/(ws|mcp|revoke)$/);
     if (t) {
       // MCP の長い待ち(wait_for_event)も1回と数える。CONNECT_LIMITER は1分120回なので足りる
       if (!isWs && (await limited(env.CONNECT_LIMITER, req))) return tooMany();
-      const key = t[1].length === 20 ? t[1] : normalizeJoinCode(t[1]);
-      if (key.length !== 20 && !isJoinCode(key)) return new Response("not found", { status: 404 });
-      return env.TEACHER.get(env.TEACHER.idFromName(key)).fetch(req);
+      const code = normalizeJoinCode(t[1]);
+      if (!isJoinCode(code)) return new Response("not found", { status: 404 });
+      const link = env.TEACHER.get(env.TEACHER.idFromName(code));
+      if (t[2] !== "revoke") return link.fetch(req);
+      if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
+      // アプリ(別オリジン)からも結果を読めるように、CORS のヘッダーを付けて返す
+      const r = await link.fetch(req);
+      return json({ ok: r.ok }, r.status);
     }
     if (url.pathname === "/mcp") {
       if (await limited(env.CONNECT_LIMITER, req)) return tooMany();
@@ -101,6 +108,7 @@ export default {
           if (res.status === 404) return undefined;
           return res.status === 202 ? null : ((await res.json()) as Json);
         }),
+        false,
       );
     }
     const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9-]{6,64})\/ws$/);
