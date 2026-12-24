@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/client/main.ts --bundle --format=esm --target=es2022 --outfile=public/app.js && node tools/copy-ort.mjs",
+    "build": "esbuild src/client/main.ts --bundle --format=esm --target=es2022 --define:__GO3V3_BUILD__='\"'$(git rev-parse --short HEAD 2>/dev/null || echo dev)'\"' --outfile=public/app.js && node tools/copy-ort.mjs",
     "start": "npm run build && tsx src/server/server.ts",
     "dev": "node tools/copy-ort.mjs && (esbuild src/client/main.ts --bundle --format=esm --target=es2022 --outfile=public/app.js --watch & tsx watch src/server/server.ts)",
     "test": "node --import tsx --test test/*.test.ts",

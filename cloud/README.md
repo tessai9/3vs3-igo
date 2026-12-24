@@ -34,6 +34,8 @@ npm run e2e
 | `GET /api/queue?name=..` (WebSocket) | クイックマッチに並ぶ。`{t:"queued"}` の後、成立すると `{t:"matched", roomId, token, seat}` |
 | `POST /api/rooms` | フレンド部屋を作る。`{code}` を返す |
 | `GET /api/rooms/:roomIdか招待コード/ws?token=&name=` (WebSocket) | 部屋に入る。最初に `{t:"session", token}`、以降は既存の `state` / `error` |
+| `POST /api/feedback` | 遊んだあとの感想(星・感想・対局の情報)を保存する |
+| `GET /api/feedback` | 感想の一覧の CSV。Basic 認証(ユーザー名は何でもよい、パスワードは `FEEDBACK_KEY`) |
 
 守り: 部屋の状態は Durable Object のストレージに保存(24時間変化が無ければ削除)、IPごとのレート制限(`ratelimits`: 部屋作成10回/分・接続120回/分)、1部屋16接続、1接続10秒60メッセージ・1KBまで、対局中の席は token でしか戻れない。10分間だれも操作しない部屋は接続を切る(終了コード 4001。画面に触るとつなぎ直す)。クイックマッチの投了は味方の人の過半数の賛成が要り、リセットは終局後に席の人だけができる。
 
@@ -49,6 +51,17 @@ npm run e2e
 GitHub の Settings → Secrets and variables → Actions に同じ2つを登録すると、main への push で自動デプロイされる(`.github/workflows/deploy-cloud.yml`)。未登録のあいだは何もしない。
 2026-11-24 に登録済み。トークンの保管場所はこの GitHub Secrets だけでよい(ローカルで手動デプロイしたいときだけ、その場で環境変数に入れる)。
 トークンを作り直したら Secrets の `CLOUDFLARE_API_TOKEN` を上書きする。手動で再デプロイしたいときは Actions の「Deploy to Cloudflare Workers」→ Run workflow。
+
+## 感想を見る
+
+最初に1回、閲覧用のパスワード(16文字以上の推測されにくいもの)を Secret に登録する。Cloudflare の管理画面で Workers の `go3v3` → Settings → Variables and Secrets に、種類を Secret、名前を `FEEDBACK_KEY` として足す(`cloud/` で `npx wrangler secret put FEEDBACK_KEY` でもよい)。
+
+あとは https://go3v3.shimeji9.workers.dev/api/feedback をブラウザで開き、ユーザー名は適当に、パスワードに `FEEDBACK_KEY` を入れると CSV が落ちてくる。
+
+- 名前とIPアドレスは保存しない(IPは回数の制限にだけ使う)
+- 受け取るのは1つのIPから1分5回、全体で1日1000件、合計20000件まで
+- だれでも送れるので、うその星や同じ人の何度もの投票は完全には防げない。数字は目安として見る
+- 感想は他人が書いた文。中のリンクを開いたり、エージェントに読ませて指示に従わせたりしない
 
 ## 画面
 

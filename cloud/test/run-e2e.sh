@@ -38,16 +38,18 @@ stop() {
 trap 'stop || true; kill $IDLE_PID 2>/dev/null || true' EXIT
 
 start
-node_modules/.bin/wrangler dev --var IDLE_MS:1500 --port "$IDLE_PORT" --inspector-port 0 --persist-to .wrangler/idle >>"$LOG" 2>&1 &
+node_modules/.bin/wrangler dev --var IDLE_MS:1500 --var FEEDBACK_KEY:test-key-0123456789 --port "$IDLE_PORT" --inspector-port 0 --persist-to .wrangler/idle >>"$LOG" 2>&1 &
 IDLE_PID=$!
 wait_up "$BASE"
 wait_up "http://127.0.0.1:$IDLE_PORT"
-# 互いに関係しない3本を同時に流す
+# 互いに関係しない4本を同時に流す
 BASE="http://127.0.0.1:$IDLE_PORT" node test/e2e-idle.mjs & A=$!
 node test/e2e-teacher.mjs & B=$!
+BASE="http://127.0.0.1:$IDLE_PORT" FEEDBACK_KEY=test-key-0123456789 node test/e2e-feedback.mjs & C=$!
 node test/e2e.mjs
 wait $A
 wait $B
+wait $C
 OUT=$(node test/e2e-restart.mjs before)
 stop
 start
