@@ -23,6 +23,8 @@ import { loadEvaluator } from "./nn-cpu.js";
 import { runAnalysis } from "./agent-analysis.js";
 import type { Analysis } from "../shared/agent-events.js";
 import { FinishOffer } from "./finish-offer.js";
+import { feedbackDone, type FeedbackCard } from "./feedback-card.js";
+import "./feedback-card.js";
 import type { Game } from "../shared/game.js";
 import type { SeatName, TurnInfo } from "../shared/agent-events.js";
 
@@ -111,6 +113,7 @@ export class GoApp extends HTMLElement {
         <span id="conn" class="conn">接続中…</span>
       </header>
       <go-lobby id="lobby" hidden></go-lobby>
+      <div id="lobby-fb" hidden><button id="fb-open" class="small">💬 感想を送る</button></div>
       <div id="game" hidden>
       <section id="status"><div id="msg"></div><div class="timer"><i id="bar"></i></div><ol id="order"></ol></section>
       <main>
@@ -121,6 +124,7 @@ export class GoApp extends HTMLElement {
           <div id="latest" hidden></div>
           <div id="controls"></div>
           <div id="agentbox" hidden></div>
+          <feedback-card id="feedback" hidden></feedback-card>
           <coach-panel id="coach" hidden></coach-panel>
         </div>
         <team-panel id="white"></team-panel>
@@ -146,6 +150,7 @@ export class GoApp extends HTMLElement {
       this.showAgentBox = !this.showAgentBox;
       this.renderAgentBox();
     });
+    (this.$("#fb-open") as HTMLElement).addEventListener("click", () => this.feedback.open("lobby", null));
     const lobby = this.$("#lobby") as GoLobby;
     lobby.getName = () => this.name;
     lobby.addEventListener("enter", (e) => this.enter((e as CustomEvent<OnlineConn>).detail));
@@ -171,6 +176,28 @@ export class GoApp extends HTMLElement {
 
   private $(sel: string) {
     return this.root.querySelector(sel)!;
+  }
+
+  private get feedback() {
+    return this.$("#feedback") as FeedbackCard;
+  }
+
+  /** 対局が終わったら感想カードを出し、次の対局に移ったらしまう */
+  private async offerFeedback(prev: RoomView | null, r: RoomView) {
+    if (r.status !== "ended") return this.feedback.dismiss();
+    if (prev?.status !== "playing" || r.you.seat === null || !r.result) return;
+    const kind = this.conn?.kind;
+    const mode = this.learn ? "learn" : this.localRoom ? "cpu" : kind === "match" || kind === "friend" ? kind : null;
+    if (!mode || feedbackDone(mode)) return;
+    const game = {
+      size: r.size,
+      moves: r.moveCount,
+      outcome: r.seats[r.you.seat].color === r.result.winner ? ("win" as const) : ("lose" as const),
+      reason: r.result.reason,
+      agent: this.agent.active && (!!this.learn || this.agent.seats.size > 0),
+    };
+    // 送り先が無い所(GitHub Pages・ローカルの Node サーバー・通信できないとき)では出さない
+    if ((await hasOnlineApi()) && this.room?.status === "ended") this.feedback.open(mode, game);
   }
 
   /** URLから、ロビーを出すか・どの部屋に入るかを決める */
@@ -225,6 +252,9 @@ export class GoApp extends HTMLElement {
     const lobby = this.$("#lobby") as GoLobby;
     lobby.hidden = false;
     lobby.showMenu(error);
+    this.feedback.dismiss();
+    (this.$("#lobby-fb") as HTMLElement).hidden = false;
+    this.$("#lobby-fb").append(this.feedback);
     this.$("#roominfo").innerHTML = "";
     this.$("#conn").textContent = "";
   }
@@ -238,6 +268,9 @@ export class GoApp extends HTMLElement {
     const q = conn.kind === "match" ? `?match=${conn.roomId}` : `?room=${encodeURIComponent(conn.kind === "friend" ? conn.code : conn.room)}`;
     history.replaceState(null, "", location.pathname + q);
     (this.$("#lobby") as HTMLElement).hidden = true;
+    this.feedback.dismiss();
+    (this.$("#lobby-fb") as HTMLElement).hidden = true;
+    this.$("#coach").before(this.feedback);
     (this.$("#game") as HTMLElement).hidden = false;
     this.renderRoomInfo();
     this.connect();
@@ -649,8 +682,10 @@ export class GoApp extends HTMLElement {
     if (m.t === "error") this.toast(m.message);
     else {
       this.clockOffset = m.room.serverNow - Date.now();
+      const prev = this.room;
       this.room = m.room;
       this.narrate(m.room);
+      void this.offerFeedback(prev, m.room);
       this.finishOffer?.update(m.room);
       this.render();
     }
@@ -975,6 +1010,7 @@ button.small { padding:4px 10px; font-size:12px; }
 #latest .g.dubious { background:#d68910; } #latest .g.bad { background:#c0392b; }
 #latest .tx:empty { display:none; }
 #agentbox { width:100%; max-width:640px; background:var(--panel); border-radius:10px; padding:2px 12px 10px; box-sizing:border-box; }
+#lobby-fb { margin-top:14px; display:flex; flex-direction:column; align-items:center; gap:10px; }
 .code { letter-spacing:.12em; font-family:ui-monospace, monospace; }
 .tag { font-size:12px; background:var(--accent); color:#fff; border-radius:4px; padding:2px 8px; }
 header a { color:var(--accent); font-size:13px; }
