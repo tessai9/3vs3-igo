@@ -14,6 +14,7 @@
 // 対局の中身は既存の src/server/room.ts をそのまま Durable Object の中で動かす。
 import { inviteCode, isInviteCode } from "./queue.js";
 import { handleMcpHttp, handleSharedRpc, type Json } from "./mcp.js";
+import { accessEntry, type Note } from "./access-log.js";
 import { BODY_MAX, parseFeedback } from "../../src/shared/feedback.js";
 import { JOIN_CODE_CHARS, isJoinCode, normalizeJoinCode } from "../../src/shared/agent.js";
 export { MatchmakerDO } from "./matchmaker-do.js";
@@ -48,10 +49,11 @@ const json = (body: unknown, status = 200) =>
 const tooMany = () => json({ error: "too many requests" }, 429);
 
 /** 制限に引っかかったら true。バインディングが無い環境(テストなど)では制限しない */
-async function limited(limiter: RateLimit | undefined, req: Request, prefix = ""): Promise<boolean> {
+async function limited(limiter: RateLimit | undefined, req: Request, note: Note, prefix = ""): Promise<boolean> {
   if (!limiter) return false;
   const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
   const { success } = await limiter.limit({ key: prefix + ip });
+  if (!success) note.limited = true;
   return !success;
 }
 
@@ -73,10 +75,10 @@ async function canReadFeedback(req: Request, key: string): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(await hash(given), await hash(key));
 }
 
-async function handleFeedback(req: Request, env: Env): Promise<Response> {
+async function handleFeedback(req: Request, env: Env, note: Note): Promise<Response> {
   const store = env.FEEDBACK.get(env.FEEDBACK.idFromName("global"));
   if (req.method === "POST") {
-    if (await limited(env.FEEDBACK_LIMITER, req)) return tooMany();
+    if (await limited(env.FEEDBACK_LIMITER, req, note)) return tooMany();
     // 1文字は最大3バイト。大きすぎる本文は読む前に断る
     if (Number(req.headers.get("content-length") ?? 0) > BODY_MAX * 3) return json({ error: "too large" }, 413);
     const fb = parseFeedback(await req.text());
@@ -85,10 +87,12 @@ async function handleFeedback(req: Request, env: Env): Promise<Response> {
     return json({ ok: r.ok }, r.status);
   }
   if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
-  if (await limited(env.FEEDBACK_LIMITER, req, "read:")) return tooMany();
+  if (await limited(env.FEEDBACK_LIMITER, req, note, "read:")) return tooMany();
   const key = env.FEEDBACK_KEY ?? "";
   if (key.length < FEEDBACK_KEY_MIN) return new Response(`FEEDBACK_KEY(${FEEDBACK_KEY_MIN}文字以上)を登録すると見られます`, { status: 503 });
   if (!(await canReadFeedback(req, key))) {
+    // 鍵なしの1回目は、ブラウザがパスワードを聞く前の普通の動き
+    if (req.headers.has("authorization")) note.guess = true;
     return new Response("unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="go3v3 feedback"' } });
   }
   const r = await store.fetch("https://feedback/csv");
@@ -111,70 +115,87 @@ function joinCode(): string {
   return Array.from(bytes, (b) => JOIN_CODE_CHARS[b % JOIN_CODE_CHARS.length]).join("");
 }
 
+async function handle(req: Request, env: Env, note: Note): Promise<Response> {
+  const url = new URL(req.url);
+  const isWs = req.headers.get("upgrade") === "websocket";
+  if (isWs && (await limited(env.CONNECT_LIMITER, req, note))) return tooMany();
+  if (url.pathname === "/api/queue") {
+    // 待ち行列は1つの Durable Object にまとめる(カジュアル規模なら1つで足りる)
+    return env.MATCHMAKER.get(env.MATCHMAKER.idFromName("global")).fetch(req);
+  }
+  if (url.pathname === "/api/rooms" && req.method === "POST") {
+    if (await limited(env.CREATE_LIMITER, req, note)) return tooMany();
+    for (let i = 0; i < 3; i++) {
+      const code = inviteCode();
+      const stub = env.ROOM.get(env.ROOM.idFromName(`friend:${code}`));
+      const r = await stub.fetch("https://room/init", { method: "POST", body: JSON.stringify({ mode: "friend", roomId: code }) });
+      if (r.ok) return json({ code });
+    }
+    return json({ error: "could not create a room" }, 503);
+  }
+  if (url.pathname === "/api/teacher" && req.method === "POST") {
+    if (await limited(env.CREATE_LIMITER, req, note)) return tooMany();
+    for (let i = 0; i < 3; i++) {
+      const id = joinCode();
+      const r = await env.TEACHER.get(env.TEACHER.idFromName(id)).fetch("https://link/init", { method: "POST" });
+      if (r.ok) return json({ id, ...((await r.json()) as { key: string }) });
+    }
+    return json({ error: "could not create a link" }, 503);
+  }
+  const t = url.pathname.match(/^\/api\/teacher\/([A-Za-z0-9-]{8,9})\/(ws|mcp|revoke)$/);
+  if (t) {
+    // MCP の長い待ち(wait_for_event)も1回と数える。CONNECT_LIMITER は1分120回なので足りる
+    if (!isWs && (await limited(env.CONNECT_LIMITER, req, note))) return tooMany();
+    const code = normalizeJoinCode(t[1]);
+    if (!isJoinCode(code)) return new Response("not found", { status: 404 });
+    const link = env.TEACHER.get(env.TEACHER.idFromName(code));
+    if (t[2] !== "revoke") return link.fetch(req);
+    if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
+    // アプリ(別オリジン)からも結果を読めるように、CORS のヘッダーを付けて返す
+    const r = await link.fetch(req);
+    return json({ ok: r.ok }, r.status);
+  }
+  if (url.pathname === "/mcp") {
+    if (await limited(env.CONNECT_LIMITER, req, note)) return tooMany();
+    return handleMcpHttp(req, (rpc) =>
+      handleSharedRpc(rpc, async (code, r) => {
+        const res = await env.TEACHER.get(env.TEACHER.idFromName(code)).fetch("https://link/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(r),
+        });
+        if (res.status === 404) {
+          note.guess = true;
+          return undefined;
+        }
+        return res.status === 202 ? null : ((await res.json()) as Json);
+      }),
+      false,
+    );
+  }
+  const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9-]{6,64})\/ws$/);
+  if (m) {
+    const id = m[1];
+    const name = isInviteCode(id.toUpperCase()) ? `friend:${id.toUpperCase()}` : `match:${id}`;
+    return env.ROOM.get(env.ROOM.idFromName(name)).fetch(req);
+  }
+  if (url.pathname === "/api/feedback") return handleFeedback(req, env, note);
+  if (url.pathname === "/api/health") return json({ ok: true });
+  return new Response("not found", { status: 404 });
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    const url = new URL(req.url);
-    const isWs = req.headers.get("upgrade") === "websocket";
-    if (isWs && (await limited(env.CONNECT_LIMITER, req))) return tooMany();
-    if (url.pathname === "/api/queue") {
-      // 待ち行列は1つの Durable Object にまとめる(カジュアル規模なら1つで足りる)
-      return env.MATCHMAKER.get(env.MATCHMAKER.idFromName("global")).fetch(req);
+    const note: Note = {};
+    const start = Date.now();
+    let status = 500;
+    try {
+      const res = await handle(req, env, note);
+      status = res.status;
+      return res;
+    } finally {
+      // 失敗して例外になったときも残す
+      console.log(accessEntry(req, status, Date.now() - start, note));
     }
-    if (url.pathname === "/api/rooms" && req.method === "POST") {
-      if (await limited(env.CREATE_LIMITER, req)) return tooMany();
-      for (let i = 0; i < 3; i++) {
-        const code = inviteCode();
-        const stub = env.ROOM.get(env.ROOM.idFromName(`friend:${code}`));
-        const r = await stub.fetch("https://room/init", { method: "POST", body: JSON.stringify({ mode: "friend", roomId: code }) });
-        if (r.ok) return json({ code });
-      }
-      return json({ error: "could not create a room" }, 503);
-    }
-    if (url.pathname === "/api/teacher" && req.method === "POST") {
-      if (await limited(env.CREATE_LIMITER, req)) return tooMany();
-      for (let i = 0; i < 3; i++) {
-        const id = joinCode();
-        const r = await env.TEACHER.get(env.TEACHER.idFromName(id)).fetch("https://link/init", { method: "POST" });
-        if (r.ok) return json({ id, ...((await r.json()) as { key: string }) });
-      }
-      return json({ error: "could not create a link" }, 503);
-    }
-    const t = url.pathname.match(/^\/api\/teacher\/([A-Za-z0-9-]{8,9})\/(ws|mcp|revoke)$/);
-    if (t) {
-      // MCP の長い待ち(wait_for_event)も1回と数える。CONNECT_LIMITER は1分120回なので足りる
-      if (!isWs && (await limited(env.CONNECT_LIMITER, req))) return tooMany();
-      const code = normalizeJoinCode(t[1]);
-      if (!isJoinCode(code)) return new Response("not found", { status: 404 });
-      const link = env.TEACHER.get(env.TEACHER.idFromName(code));
-      if (t[2] !== "revoke") return link.fetch(req);
-      if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
-      // アプリ(別オリジン)からも結果を読めるように、CORS のヘッダーを付けて返す
-      const r = await link.fetch(req);
-      return json({ ok: r.ok }, r.status);
-    }
-    if (url.pathname === "/mcp") {
-      if (await limited(env.CONNECT_LIMITER, req)) return tooMany();
-      return handleMcpHttp(req, (rpc) =>
-        handleSharedRpc(rpc, async (code, r) => {
-          const res = await env.TEACHER.get(env.TEACHER.idFromName(code)).fetch("https://link/mcp", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(r),
-          });
-          if (res.status === 404) return undefined;
-          return res.status === 202 ? null : ((await res.json()) as Json);
-        }),
-        false,
-      );
-    }
-    const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9-]{6,64})\/ws$/);
-    if (m) {
-      const id = m[1];
-      const name = isInviteCode(id.toUpperCase()) ? `friend:${id.toUpperCase()}` : `match:${id}`;
-      return env.ROOM.get(env.ROOM.idFromName(name)).fetch(req);
-    }
-    if (url.pathname === "/api/feedback") return handleFeedback(req, env);
-    if (url.pathname === "/api/health") return json({ ok: true });
-    return new Response("not found", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;
