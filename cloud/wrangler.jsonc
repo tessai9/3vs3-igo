@@ -26,5 +26,12 @@
     { "name": "CONNECT_LIMITER", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } },
     { "name": "FEEDBACK_LIMITER", "namespace_id": "1003", "simple": { "limit": 5, "period": 60 } }
   ],
+  // アクセスの記録(src/access-log.ts)を Workers Logs に残す。無料枠は1日0.5GB・7日間。
+  // 標準の記録(invocation_logs)はIPアドレスがそのまま入るので使わない。URL の ? 以降には合言葉や名前が入るので消す
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false, "head_sampling_rate": 1 }
+  },
   "vars": { "QUEUE_WAIT_MS": "20000", "CPU_DELAY_MS": "700", "MOVE_SECONDS": "30" }
 }
